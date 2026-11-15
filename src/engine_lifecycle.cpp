@@ -351,6 +351,19 @@ CancellationReport SchedulerEngine::cancel_request(ScheduleRequestId request, st
         report.status = Status(ErrorCode::NotFound, "no such scheduling request: " + request.to_string());
         return report;
     }
+    // A finished or already cancelled request keeps its recorded outcome.
+    if (stored->second.state == RequestState::Cancelled) {
+        report.status = Status(ErrorCode::Cancelled, "scheduling request was already cancelled");
+        report.detail = "duplicate cancellation ignored";
+        return report;
+    }
+    if (stored->second.state == RequestState::Completed || stored->second.state == RequestState::Failed) {
+        report.status = Status(ErrorCode::StalePlacement,
+                               std::string("scheduling request already finished: ") +
+                                   std::string(request_state_name(stored->second.state)));
+        report.detail = "cancellation had no effect";
+        return report;
+    }
     for (auto& entry : state_->placements) {
         PlacementRecord& placement = entry.second;
         if (placement.request != request || !placement_state_is_live(placement.state)) {
@@ -410,6 +423,44 @@ Result<ReassignmentReport> SchedulerEngine::reassign_placement(PlacementId place
     auto stored = state_->requests.find(record.request);
     if (stored == state_->requests.end()) {
         return Status(ErrorCode::NotFound, "the placement's scheduling request is no longer recorded");
+    }
+    // A revoked placement is replaced at most once, and only while its request
+    // still wants placement: a repeated reassignment, a cancelled or finished
+    // request, or a unit that already holds a live placement must never produce
+    // a second live placement.
+    switch (stored->second.state) {
+        case RequestState::Cancelled:
+            return Status(ErrorCode::Cancelled, "the scheduling request was cancelled; reassignment refused");
+        case RequestState::Completed:
+        case RequestState::Failed:
+            return Status(ErrorCode::StalePlacement, "the scheduling request already finished; reassignment refused");
+        case RequestState::Placed:
+            return Status(ErrorCode::StalePlacement,
+                          "the scheduling request already holds a current placement; reassignment refused");
+        case RequestState::Submitted:
+        case RequestState::NoPlacement:
+            break;
+    }
+    for (const auto& entry : state_->placements) {
+        const PlacementRecord& other = entry.second;
+        if (other.request == record.request && other.generation.value() > record.generation.value()) {
+            return Status(ErrorCode::StalePlacement,
+                          "placement was already replaced by " + other.id.to_string());
+        }
+    }
+    {
+        UnitKey unit;
+        unit.experiment = record.experiment;
+        unit.generation = record.experiment_generation;
+        unit.trial = record.trial;
+        const auto current = state_->unit_current.find(unit);
+        if (current != state_->unit_current.end()) {
+            const auto holder = state_->placements.find(current->second);
+            if (holder != state_->placements.end() && placement_state_is_live(holder->second.state)) {
+                return Status(ErrorCode::Busy, "a placement is already current for this scheduling unit: " +
+                                                   holder->second.id.to_string());
+            }
+        }
     }
     if (record.reassignment_count >= stored->second.request.max_reassignments) {
         return Status(ErrorCode::ReassignmentRequired,

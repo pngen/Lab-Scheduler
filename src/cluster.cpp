@@ -187,7 +187,14 @@ struct CoordinatorServer::Impl {
     std::mutex peers_mutex{};
     std::vector<std::weak_ptr<Peer>> peers{};
     std::mutex threads_mutex{};
-    std::vector<std::thread> threads{};
+    // One thread per live connection. A finished thread is joined when the
+    // next connection is accepted, so the vector never grows past the
+    // configured connection bound.
+    struct ConnectionThread {
+        std::thread thread{};
+        std::shared_ptr<std::atomic<bool>> finished{};
+    };
+    std::vector<ConnectionThread> threads{};
     // Persistence is serialized: two accepted mutations can be committed
     // concurrently by different connection threads, and an interleaved write
     // must never be able to become authoritative.
@@ -201,15 +208,27 @@ struct CoordinatorServer::Impl {
         peers.push_back(peer);
     }
 
-    std::shared_ptr<Peer> find_worker_peer(WorkerId worker) {
+    std::shared_ptr<Peer> find_worker_peer(WorkerId worker, WorkerBootId boot) {
         const std::lock_guard<std::mutex> guard(peers_mutex);
         for (const std::weak_ptr<Peer>& entry : peers) {
             const std::shared_ptr<Peer> peer = entry.lock();
-            if (peer && peer->is_worker && peer->worker == worker) {
+            if (peer && peer->is_worker && peer->worker == worker && peer->boot == boot) {
                 return peer;
             }
         }
         return nullptr;
+    }
+
+    std::vector<std::shared_ptr<Peer>> all_peers() {
+        std::vector<std::shared_ptr<Peer>> out;
+        const std::lock_guard<std::mutex> guard(peers_mutex);
+        for (const std::weak_ptr<Peer>& entry : peers) {
+            const std::shared_ptr<Peer> peer = entry.lock();
+            if (peer) {
+                out.push_back(peer);
+            }
+        }
+        return out;
     }
 
     std::vector<std::shared_ptr<Peer>> worker_peers() {
@@ -234,9 +253,9 @@ CoordinatorServer::~CoordinatorServer() {
     }
     if (impl_) {
         const std::lock_guard<std::mutex> guard(impl_->threads_mutex);
-        for (std::thread& thread : impl_->threads) {
-            if (thread.joinable()) {
-                thread.join();
+        for (Impl::ConnectionThread& connection : impl_->threads) {
+            if (connection.thread.joinable()) {
+                connection.thread.join();
             }
         }
     }
@@ -272,6 +291,15 @@ Result<CoordinatorStatus> CoordinatorServer::start(const CoordinatorConfig& conf
 
     static_cast<void>(network_runtime());
     impl_->config = config;
+    if (!config.state_path.empty()) {
+        // The epoch this start advanced to is made durable before anything is
+        // served: a coordinator that stops before its first mutation must not
+        // let the next start issue the same epoch again.
+        const Status persisted = save_state();
+        if (!persisted.ok()) {
+            return persisted;
+        }
+    }
     Status listen_status = impl_->listener.listen_loopback(config.port, 64);
     if (!listen_status.ok()) {
         return listen_status;
@@ -287,8 +315,10 @@ Status CoordinatorServer::save_state(const std::string& path) {
     if (path.empty()) {
         return Status(ErrorCode::InvalidArgument, "no persistence path configured");
     }
-    const DurableState state = engine_->export_state();
+    // The snapshot is taken under the persistence lock, so a snapshot exported
+    // earlier can never be written after a later one.
     const std::lock_guard<std::mutex> guard(impl_->persist_mutex);
+    const DurableState state = engine_->export_state();
     return save_durable_state(state, path, impl_->config.limits);
 }
 
@@ -328,11 +358,31 @@ Status CoordinatorServer::run() {
         }
         auto peer = std::make_shared<Peer>();
         peer->socket = accepted.take();
-        impl_->register_peer(peer);
 
         {
             const std::lock_guard<std::mutex> guard(impl_->threads_mutex);
-            impl_->threads.emplace_back([this, peer]() {
+            // Join the connection threads that have finished, then enforce the
+            // configured connection bound: a connection beyond it is closed.
+            auto& threads = impl_->threads;
+            for (auto it = threads.begin(); it != threads.end();) {
+                if (it->finished->load()) {
+                    if (it->thread.joinable()) {
+                        it->thread.join();
+                    }
+                    it = threads.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (threads.size() >= impl_->config.max_connections) {
+                peer->socket.close();
+                continue;
+            }
+            impl_->register_peer(peer);
+            auto finished = std::make_shared<std::atomic<bool>>(false);
+            Impl::ConnectionThread connection;
+            connection.finished = finished;
+            connection.thread = std::thread([this, peer, finished]() {
                 SchedulerEngine& engine = *engine_;
                 const Limits& limits = impl_->config.limits;
                 std::vector<std::byte> storage;
@@ -364,7 +414,7 @@ Status CoordinatorServer::run() {
                                 return;
                             }
                             const std::shared_ptr<Peer> worker_peer =
-                                impl_->find_worker_peer(decision.placement.worker);
+                                impl_->find_worker_peer(decision.placement.worker, decision.placement.worker_boot);
                             if (!worker_peer) {
                                 return;
                             }
@@ -386,11 +436,21 @@ Status CoordinatorServer::run() {
                                     reply_error(hello.code(), hello.message());
                                     break;
                                 }
-                                static_cast<void>(
-                                    engine.worker_connected(hello.value().worker, hello.value().boot));
-                                peer->worker = hello.value().worker;
-                                peer->boot = hello.value().boot;
-                                peer->is_worker = true;
+                                const ResourceLossReport connected =
+                                    engine.worker_connected(hello.value().worker, hello.value().boot);
+                                if (!connected.status.ok()) {
+                                    // A retired incarnation is not admitted as a worker.
+                                    reply_error(connected.status.code, connected.status.message);
+                                    break;
+                                }
+                                {
+                                    // Other connection threads read these fields
+                                    // under the peers lock.
+                                    const std::lock_guard<std::mutex> peers_guard(impl_->peers_mutex);
+                                    peer->worker = hello.value().worker;
+                                    peer->boot = hello.value().boot;
+                                    peer->is_worker = true;
+                                }
                                 announced_worker = true;
                                 HelloAckMessage ack;
                                 ack.epoch = engine.epoch();
@@ -754,31 +814,36 @@ Status CoordinatorServer::run() {
                             static_cast<void>(save_state());
                         }
                     }
+                    finished->store(true);
                     peer->socket.close();
                 } catch (const std::exception& error) {
                     std::fprintf(stderr, "coordinator connection failed: %s\n", error.what());
                     std::fflush(stderr);
+                    finished->store(true);
                     peer->socket.close();
                 } catch (...) {
                     std::fprintf(stderr, "coordinator connection failed: unknown exception\n");
                     std::fflush(stderr);
+                    finished->store(true);
                     peer->socket.close();
                 }
             });
+            threads.push_back(std::move(connection));
         }
     }
 
-    // Shutdown: stop accepting, then close every peer so its thread can end.
+    // Shutdown: stop accepting, then close every peer (workers and clients
+    // alike) so its thread can end.
     impl_->listener.close();
-    for (const std::shared_ptr<Peer>& peer : impl_->worker_peers()) {
+    for (const std::shared_ptr<Peer>& peer : impl_->all_peers()) {
         peer->socket.shutdown_both();
         peer->socket.close();
     }
     {
         const std::lock_guard<std::mutex> guard(impl_->threads_mutex);
-        for (std::thread& thread : impl_->threads) {
-            if (thread.joinable()) {
-                thread.join();
+        for (Impl::ConnectionThread& connection : impl_->threads) {
+            if (connection.thread.joinable()) {
+                connection.thread.join();
             }
         }
         impl_->threads.clear();

@@ -46,7 +46,9 @@ LS_TEST(advertisements_from_a_stale_incarnation_cannot_restore_authority) {
     ResourceAdvertisement stale = advertisement;
     stale.boot = WorkerBootId::from_value(0x22);
     const Result<ResourceRecord> published = engine.publish_resource_state(stale);
-    LS_CHECK(published.ok() || published.code() == ErrorCode::Unauthorized);
+    LS_CHECK_EQ(published.code(), ErrorCode::Unauthorized);
+    const Result<ResourceRecord> after = engine.get_resource(ResourceId::from_value(0x4002));
+    LS_CHECK(after.ok() && !after.value().dynamic_authoritative);
 
     ResourceAdvertisement foreign = advertisement;
     foreign.worker = WorkerId::from_value(0x99);

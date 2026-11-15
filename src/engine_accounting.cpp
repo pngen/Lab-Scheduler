@@ -235,6 +235,21 @@ InvariantReport SchedulerEngine::validate_invariants() const {
                 check.detail += "unit map references a non-live placement; ";
             }
         }
+        std::map<UnitKey, std::uint32_t> live_per_unit;
+        for (const auto& entry : state_->placements) {
+            const PlacementRecord& placement = entry.second;
+            if (!placement_state_is_live(placement.state)) {
+                continue;
+            }
+            UnitKey key;
+            key.experiment = placement.experiment;
+            key.generation = placement.experiment_generation;
+            key.trial = placement.trial;
+            if (++live_per_unit[key] == 2) {
+                check.ok = false;
+                check.detail += "more than one live placement for one schedulable unit; ";
+            }
+        }
         report.checks.push_back(std::move(check));
     }
     {

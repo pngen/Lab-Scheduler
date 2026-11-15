@@ -6,6 +6,7 @@
 #include <compare>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,9 @@ struct SchedulerState {
     std::map<DecisionId, Explanation> decisions{};
     std::map<UnitKey, PlacementId> unit_current{};
     std::map<std::string, std::uint64_t> tenant_service{};
+    // Incarnations that were superseded by a newer boot or lost: a retired boot
+    // can never become a worker's current incarnation again.
+    std::map<WorkerId, std::set<WorkerBootId>> retired_boots{};
 
     std::vector<AuditRecord> audit{};
     std::uint64_t audit_sequence = 0;
@@ -66,10 +70,13 @@ void revoke_reservation(SchedulerState& state, ReservationRecord& reservation, s
 
 // Adopts (worker, boot) as the current incarnation, invalidating any previous
 // incarnation first. This is the only path that can make a worker's dynamic
-// state authoritative.
+// state authoritative. A retired boot is refused with STALE_WORKER.
 [[nodiscard]] ResourceLossReport adopt_worker_incarnation(SchedulerState& state, const EngineConfig& config,
                                                           WorkerId worker, WorkerBootId boot,
                                                           std::string detail);
+
+// Whether (worker, boot) names the worker's current, non-retired incarnation.
+[[nodiscard]] bool is_current_incarnation(const SchedulerState& state, WorkerId worker, WorkerBootId boot);
 
 [[nodiscard]] Status check_epoch(const SchedulerState& state, CoordinatorEpoch epoch);
 [[nodiscard]] std::string resource_summary(const ResourceRecord& resource);

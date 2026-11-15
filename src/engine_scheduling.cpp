@@ -455,10 +455,10 @@ bool domains_are_disjoint(const ResourceRecord& a, const ResourceRecord& b, Topo
 }
 
 // Two eligible resources are interchangeable when they score identically on
-// every factor and carry the same topology, ownership and claim shape. Only
-// the identity that wins the deterministic tie-break can ever be selected, so
-// exploring both would multiply the candidate space by the number of identical
-// resources without changing the outcome.
+// every factor and carry the same topology at every scope, the same ownership,
+// the same dataset locality evidence and the same claim shape. Exploring more
+// of them than the tie-break can select would multiply the candidate space by
+// the number of identical resources without changing the outcome.
 std::string interchangeability_key(const CandidateResource& candidate, const ResourceRecord& resource) {
     std::string key;
     for (std::size_t f = 0; f < kRankingFactorCount; ++f) {
@@ -471,6 +471,10 @@ std::string interchangeability_key(const CandidateResource& candidate, const Res
     key.push_back(':');
     key += decimal_u64(resource.topology.host.id.value());
     key.push_back(':');
+    key += decimal_u64(resource.topology.numa.id.value());
+    key.push_back(':');
+    key += decimal_u64(resource.topology.root_complex.id.value());
+    key.push_back(':');
     key += decimal_u64(resource.topology.rack.id.value());
     key.push_back(':');
     key += decimal_u64(resource.topology.cluster.id.value());
@@ -480,6 +484,8 @@ std::string interchangeability_key(const CandidateResource& candidate, const Res
     key += decimal_u64(resource.boot.value());
     key.push_back(':');
     key += decimal_u64(resource.generation.value());
+    key.push_back(':');
+    key += resource.locality.local_dataset_versions.empty() ? "0" : "1";
     return key;
 }
 
@@ -1009,7 +1015,18 @@ Result<Decision> schedule_locked(SchedulerState& state, const EngineConfig& conf
                       return a.id < b.id;
                   });
         {
-            std::set<std::string> seen;
+            // A placement takes one resource per requirement, so a request can
+            // need as many interchangeable resources at once as it has
+            // requirements of this class: keep that many of each kind, the ones
+            // the tie-break prefers (candidates are ordered by identity within
+            // equal scores).
+            std::size_t copies = 0;
+            for (const ResourceRequirement& other : request.requirements) {
+                if (other.resource_class == requirement.resource_class) {
+                    ++copies;
+                }
+            }
+            std::map<std::string, std::size_t> kept;
             std::vector<CandidateResource> distinct;
             distinct.reserve(plan.candidates.size());
             for (CandidateResource& candidate : plan.candidates) {
@@ -1017,7 +1034,9 @@ Result<Decision> schedule_locked(SchedulerState& state, const EngineConfig& conf
                 if (resource == state.resources.end()) {
                     continue;
                 }
-                if (seen.insert(interchangeability_key(candidate, resource->second)).second) {
+                std::size_t& count = kept[interchangeability_key(candidate, resource->second)];
+                if (count < copies) {
+                    ++count;
                     distinct.push_back(std::move(candidate));
                 }
             }

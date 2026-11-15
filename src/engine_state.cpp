@@ -206,6 +206,15 @@ ResourceLossReport invalidate_worker_incarnation(SchedulerState& state, const En
 ResourceLossReport adopt_worker_incarnation(SchedulerState& state, const EngineConfig& config, WorkerId worker,
                                             WorkerBootId boot, std::string detail) {
     ResourceLossReport report;
+    const auto retired = state.retired_boots.find(worker);
+    if (retired != state.retired_boots.end() && retired->second.count(boot) != 0) {
+        report.worker = worker;
+        report.boot = boot;
+        report.status = Status(ErrorCode::StaleWorker, "worker " + worker.to_string() + " boot=" +
+                                                           boot.to_string() + " is a retired incarnation");
+        report.detail = report.status.message;
+        return report;
+    }
     auto found = state.workers.find(worker);
     if (found == state.workers.end()) {
         WorkerRecord record;
@@ -236,6 +245,7 @@ ResourceLossReport adopt_worker_incarnation(SchedulerState& state, const EngineC
     const WorkerBootId previous = found->second.boot;
     report = invalidate_worker_incarnation(state, config, worker, previous, detail);
     report.incarnation_adopted = true;
+    state.retired_boots[worker].insert(previous);
     found = state.workers.find(worker);
     found->second.boot = boot;
     found->second.connected = true;
@@ -245,6 +255,15 @@ ResourceLossReport adopt_worker_incarnation(SchedulerState& state, const EngineC
     push_audit(state, config, "worker.reincarnated",
                      worker.to_string() + " boot=" + boot.to_string() + " replaced boot=" + previous.to_string());
     return report;
+}
+
+bool is_current_incarnation(const SchedulerState& state, WorkerId worker, WorkerBootId boot) {
+    const auto found = state.workers.find(worker);
+    if (found == state.workers.end() || !(found->second.boot == boot)) {
+        return false;
+    }
+    const auto retired = state.retired_boots.find(worker);
+    return retired == state.retired_boots.end() || retired->second.count(boot) == 0;
 }
 
 SchedulerEngine::SchedulerEngine(EngineConfig config)
@@ -543,6 +562,9 @@ ResourceLossReport SchedulerEngine::mark_worker_lost(WorkerId worker, WorkerBoot
         return report;
     }
     report = invalidate_worker_incarnation(*state_, config_, worker, boot, std::move(detail));
+    // A lost incarnation never becomes current again: the worker must return
+    // with a fresh boot identity.
+    state_->retired_boots[worker].insert(boot);
     return report;
 }
 

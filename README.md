@@ -110,9 +110,10 @@ mutable containers.
 
 ### Concurrency and lock discipline
 
-- Lock order is fixed: scheduler state, then persistence, then peer write
-  locks. Peer write locks are never taken while the scheduler state lock is
-  held.
+- Lock order is fixed: persistence, then scheduler state (a save takes its
+  snapshot under the persistence lock, so an older snapshot is never written
+  after a newer one). Peer write locks are never taken while the scheduler
+  state lock is held.
 - No read-lock to write-lock upgrade path exists: readers take copies.
 - Registration, publication, scheduling, completion, cancellation,
   reassignment, inspection and persistence never re-enter the engine.
@@ -234,10 +235,12 @@ placement, independent of registration order.
 
 Candidate sets are bounded and the search is pruned with an admissible bound.
 Candidates that are interchangeable on every ranking factor and every
-constraint (same score, same topology domains, same ownership, same claim
-shape) collapse to the single identity that would win the tie-break, because
-exploring the others cannot change the outcome. When the exploration bound
-truncates the search, the explanation says so explicitly.
+constraint (same score, same topology domains at every scope, same ownership,
+same dataset locality evidence, same claim shape) collapse to the identities
+that would win the tie-break, one for each requirement of that resource class
+in the request, because exploring the others cannot change the outcome. When
+the exploration bound truncates the search, the explanation says so
+explicitly.
 
 ### Placement authority
 
@@ -389,7 +392,7 @@ dynamic availability as current.
 
 On coordinator restart:
 
-- the coordinator epoch is advanced;
+- the coordinator epoch is advanced and persisted before anything is served;
 - every worker-owned resource becomes non-authoritative with the reason
   recorded, and must be revalidated by a fresh advertisement;
 - live placements are reconciled to REASSIGNMENT_REQUIRED;

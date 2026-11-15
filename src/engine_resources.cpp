@@ -59,8 +59,12 @@ Result<ResourceRecord> SchedulerEngine::register_resource(const ResourceAdvertis
                       "resource is already registered: " + normalized.id.to_string());
     }
     if (!normalized.worker.is_null()) {
-        static_cast<void>(adopt_worker_incarnation(*state_, config_, normalized.worker, normalized.boot,
-                                                   "resource registration"));
+        const ResourceLossReport adopted = adopt_worker_incarnation(*state_, config_, normalized.worker,
+                                                                    normalized.boot, "resource registration");
+        if (!adopted.status.ok()) {
+            return Status(ErrorCode::Unauthorized,
+                          "resource advertisement comes from a retired incarnation: " + adopted.status.message);
+        }
     }
 
     ResourceRecord record;
@@ -111,11 +115,18 @@ Result<ResourceRecord> SchedulerEngine::publish_resource_state(const ResourceAdv
         return Status(ErrorCode::Unauthorized,
                       "resource is retired and no longer accepts advertisements: " + record.id.to_string());
     }
-    if (!record.worker.is_null() && !(record.boot == normalized.boot)) {
+    if (!record.worker.is_null() && !is_current_incarnation(*state_, normalized.worker, normalized.boot)) {
         // A publication from a different incarnation is only accepted after the
-        // incarnation change has revoked the previous incarnation's authority.
-        static_cast<void>(adopt_worker_incarnation(*state_, config_, normalized.worker, normalized.boot,
-                                                   "resource state publication"));
+        // incarnation change has revoked the previous incarnation's authority;
+        // a superseded or lost incarnation can never restore authority, not even
+        // over a resource it advertised itself.
+        const ResourceLossReport adopted = adopt_worker_incarnation(*state_, config_, normalized.worker,
+                                                                    normalized.boot, "resource state publication");
+        if (!adopted.status.ok()) {
+            return Status(ErrorCode::Unauthorized, "resource " + record.id.to_string() +
+                                                       " advertisement comes from a retired incarnation: " +
+                                                       adopted.status.message);
+        }
         found = state_->resources.find(normalized.id);
         if (found == state_->resources.end()) {
             return Status(ErrorCode::InternalError, "resource disappeared during incarnation adoption");

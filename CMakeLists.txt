@@ -35,7 +35,9 @@ endfunction()
 
 if(LAB_SCHEDULER_ENABLE_ADDRESS_SANITIZER)
     if(MSVC)
-        add_compile_options(/fsanitize=address)
+        # Debug information keeps ASAN reports usable and avoids C5072, which
+        # /WX would otherwise turn into an error in Release builds.
+        add_compile_options(/fsanitize=address /Zi)
         add_link_options(/INCREMENTAL:NO)
     else()
         add_compile_options(-fsanitize=address -fno-omit-frame-pointer -g)
@@ -157,7 +159,8 @@ if(LAB_SCHEDULER_BUILD_TESTS)
         tests/test_protocol.cpp
         tests/test_concurrency.cpp
         tests/test_property.cpp
-        tests/test_adversarial.cpp)
+        tests/test_adversarial.cpp
+        tests/test_regression.cpp)
     target_include_directories(lab-scheduler-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(lab-scheduler-tests PRIVATE LabScheduler::lab_scheduler)
     lab_scheduler_strict(lab-scheduler-tests)
