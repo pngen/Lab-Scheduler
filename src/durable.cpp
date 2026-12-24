@@ -26,7 +26,8 @@ Status insert_unique(std::set<Id>& seen, const Id& id, std::string_view what) {
 }  // namespace
 
 Status validate_durable_state(const DurableState& state) {
-    if (state.format_version != kPersistenceFormatVersion) {
+    if (state.format_version < kOldestPersistenceFormatVersion ||
+        state.format_version > kPersistenceFormatVersion) {
         return Status(ErrorCode::CorruptPersistence, "unsupported durable state format version");
     }
     Status status = state.epoch.validate();
@@ -37,7 +38,8 @@ Status validate_durable_state(const DurableState& state) {
     if (state.resources.size() > limits.max_persistence_records ||
         state.requests.size() > limits.max_persistence_records ||
         state.placements.size() > limits.max_persistence_records ||
-        state.reservations.size() > limits.max_persistence_records) {
+        state.reservations.size() > limits.max_persistence_records ||
+        state.retired_incarnations.size() > limits.max_persistence_records) {
         return Status(ErrorCode::CorruptPersistence, "persisted record count exceeds the configured bound");
     }
 
@@ -133,6 +135,12 @@ Status validate_durable_state(const DurableState& state) {
                                   "persisted active reservations exceed resource capacity");
                 }
             }
+        }
+    }
+
+    for (const RetiredIncarnation& retired : state.retired_incarnations) {
+        if (retired.worker.is_null() || retired.boot.is_null()) {
+            return Status(ErrorCode::CorruptPersistence, "persisted retired incarnation identity is null");
         }
     }
 

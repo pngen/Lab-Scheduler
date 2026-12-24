@@ -115,6 +115,9 @@ Result<ResourceRecord> SchedulerEngine::publish_resource_state(const ResourceAdv
         return Status(ErrorCode::Unauthorized,
                       "resource is retired and no longer accepts advertisements: " + record.id.to_string());
     }
+    if (record.resource_class != normalized.resource_class) {
+        return Status(ErrorCode::InvalidArgument, "resource class cannot change after registration");
+    }
     if (!record.worker.is_null() && !is_current_incarnation(*state_, normalized.worker, normalized.boot)) {
         // A publication from a different incarnation is only accepted after the
         // incarnation change has revoked the previous incarnation's authority;
@@ -134,9 +137,6 @@ Result<ResourceRecord> SchedulerEngine::publish_resource_state(const ResourceAdv
     }
 
     ResourceRecord& live = found->second;
-    if (live.resource_class != normalized.resource_class) {
-        return Status(ErrorCode::InvalidArgument, "resource class cannot change after registration");
-    }
     if (normalized.capacity.slots < live.reserved_slots) {
         return Status(ErrorCode::CapacityExhausted,
                       "advertised capacity would invalidate active reservations on " + live.id.to_string());
@@ -145,6 +145,16 @@ Result<ResourceRecord> SchedulerEngine::publish_resource_state(const ResourceAdv
         normalized.capacity.slots) {
         return Status(ErrorCode::CapacityExhausted,
                       "advertised occupancy plus active reservations exceeds capacity on " + live.id.to_string());
+    }
+    const std::uint32_t claims = active_claims(*state_, live.id);
+    if (claims > session_capacity(normalized.capacity, normalized.simulator)) {
+        return Status(ErrorCode::CapacityExhausted,
+                      "advertised session capacity would invalidate active reservations on " + live.id.to_string());
+    }
+    if (normalized.sharing == SharingMode::Exclusive && claims > 1) {
+        return Status(ErrorCode::ExclusivityConflict,
+                      "resource is shared by several active reservations and cannot become exclusive: " +
+                          live.id.to_string());
     }
 
     const ResourceCapacity previous_capacity = live.capacity;

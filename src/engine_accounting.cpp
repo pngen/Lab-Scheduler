@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -280,9 +281,26 @@ InvariantReport SchedulerEngine::validate_invariants() const {
     {
         InvariantCheck check;
         check.name = "stale_authority_cannot_hold_reserved_capacity";
+        // A requirement may waive evidence currency for the resource it selects.
+        std::set<ResourceId> evidence_required;
+        for (const auto& entry : state_->placements) {
+            const PlacementRecord& placement = entry.second;
+            const auto stored = state_->requests.find(placement.request);
+            if (!placement_state_is_live(placement.state) || stored == state_->requests.end()) {
+                continue;
+            }
+            for (const SelectedResource& selected : placement.resources) {
+                for (const ResourceRequirement& requirement : stored->second.request.requirements) {
+                    if (requirement.name == selected.requirement_name && requirement.require_current_evidence) {
+                        evidence_required.insert(selected.resource);
+                    }
+                }
+            }
+        }
         for (const auto& entry : state_->resources) {
             const ResourceRecord& resource = entry.second;
-            if (!resource.dynamic_authoritative && resource.reserved_slots != 0) {
+            if (!resource.dynamic_authoritative && resource.reserved_slots != 0 &&
+                evidence_required.count(resource.id) != 0) {
                 check.ok = false;
                 check.detail += resource.id.to_string() +
                                 " holds reserved capacity while its evidence is not authoritative; ";

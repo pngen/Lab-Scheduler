@@ -29,6 +29,10 @@ using namespace lab_scheduler;
 
 int main(int argc, char** argv) {
     suppress_error_dialogs();
+    // The CUDA runtime can end the process before the C runtime flushes a pipe.
+    const struct FlushOutput {
+        ~FlushOutput() { std::fflush(stdout); }
+    } flush_output;
     static_cast<void>(argc);
     static_cast<void>(argv);
 

@@ -449,17 +449,27 @@ Status validate_resource_record(const ResourceRecord& record, const Limits& limi
     return Status{};
 }
 
+namespace {
+
+// The canonical form of a list is sorted and free of duplicates; the durable
+// and wire decoders accept no other.
+template <class Value>
+void make_canonical(std::vector<Value>& values) {
+    std::sort(values.begin(), values.end());
+    values.erase(std::unique(values.begin(), values.end()), values.end());
+}
+
+}  // namespace
+
 void normalize_advertisement(ResourceAdvertisement& advertisement) {
     std::sort(advertisement.accelerators.begin(), advertisement.accelerators.end(),
               [](const AcceleratorAttachment& a, const AcceleratorAttachment& b) { return a.id < b.id; });
-    std::sort(advertisement.locality.local_dataset_versions.begin(),
-              advertisement.locality.local_dataset_versions.end());
-    std::sort(advertisement.locality.resident_models.begin(), advertisement.locality.resident_models.end());
-    std::sort(advertisement.locality.colocated_simulators.begin(),
-              advertisement.locality.colocated_simulators.end());
-    std::sort(advertisement.labels.begin(), advertisement.labels.end());
+    make_canonical(advertisement.locality.local_dataset_versions);
+    make_canonical(advertisement.locality.resident_models);
+    make_canonical(advertisement.locality.colocated_simulators);
+    make_canonical(advertisement.labels);
     if (advertisement.simulator.has_value()) {
-        std::sort(advertisement.simulator->scenarios.begin(), advertisement.simulator->scenarios.end());
+        make_canonical(advertisement.simulator->scenarios);
     }
 }
 

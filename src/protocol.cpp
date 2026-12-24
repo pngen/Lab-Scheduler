@@ -101,8 +101,10 @@ Status read_resource_lifecycle(ByteReader& reader, ResourceLifecycle& lifecycle)
     return Status{};
 }
 
-Result<ByteReader> make_reader(std::span<const std::byte> payload) {
-    return ByteReader(payload, ErrorCode::ProtocolError);
+// Texts the receiver reads with the configured string bound. A longer one would
+// make the whole message undecodable, so it is shortened instead.
+std::string bounded(const std::string& text, const Limits& limits) {
+    return text.size() > limits.max_string_length ? text.substr(0, limits.max_string_length) : text;
 }
 
 }  // namespace
@@ -526,16 +528,18 @@ Result<std::vector<std::byte>> encode_hello(const HelloMessage& message, const L
 }
 
 Result<std::vector<std::byte>> encode_hello_ack(const HelloAckMessage& message, const Limits& limits) {
-    static_cast<void>(limits);
     ByteWriter writer;
     record_codec::write_id(writer, message.epoch);
-    writer.str(message.coordinator);
+    writer.str(bounded(message.coordinator, limits));
     return std::vector<std::byte>(writer.data().begin(), writer.data().end());
 }
 
 Result<std::vector<std::byte>> encode_resource_message(const ResourceMessage& message, const Limits& limits) {
     ByteWriter writer;
-    record_codec::write_advertisement(writer, message.advertisement, limits);
+    // The decoder accepts lists in canonical order only.
+    ResourceAdvertisement advertisement = message.advertisement;
+    normalize_advertisement(advertisement);
+    record_codec::write_advertisement(writer, advertisement, limits);
     return std::vector<std::byte>(writer.data().begin(), writer.data().end());
 }
 
@@ -548,29 +552,29 @@ Result<std::vector<std::byte>> encode_retire(const RetireMessage& message, const
 }
 
 Result<std::vector<std::byte>> encode_resource_ack(const ResourceAckMessage& message, const Limits& limits) {
-    static_cast<void>(limits);
     ByteWriter writer;
     record_codec::write_id(writer, message.resource);
     record_codec::write_id(writer, message.generation);
     writer.u8(static_cast<std::uint8_t>(message.lifecycle));
     writer.u16(static_cast<std::uint16_t>(message.code));
-    writer.str(message.detail);
+    writer.str(bounded(message.detail, limits));
     return std::vector<std::byte>(writer.data().begin(), writer.data().end());
 }
 
 Result<std::vector<std::byte>> encode_schedule(const ScheduleMessage& message, const Limits& limits) {
     ByteWriter writer;
-    record_codec::write_request(writer, message.request, limits);
+    ScheduleRequest request = message.request;
+    normalize_schedule_request(request);
+    record_codec::write_request(writer, request, limits);
     return std::vector<std::byte>(writer.data().begin(), writer.data().end());
 }
 
 Result<std::vector<std::byte>> encode_decision(const DecisionMessage& message, const Limits& limits) {
-    static_cast<void>(limits);
     ByteWriter writer;
     record_codec::write_id(writer, message.decision);
     writer.u8(static_cast<std::uint8_t>(message.outcome));
     writer.u16(static_cast<std::uint16_t>(message.failure));
-    writer.str(message.failure_detail);
+    writer.str(bounded(message.failure_detail, limits));
     record_codec::write_placement(writer, message.placement);
     record_codec::write_authority_envelope(writer, message.authority);
     writer.str(message.explanation);
@@ -603,14 +607,13 @@ Result<std::vector<std::byte>> encode_completion(const CompletionClaim& claim, c
 }
 
 Result<std::vector<std::byte>> encode_completion_ack(const CompletionAckMessage& message, const Limits& limits) {
-    static_cast<void>(limits);
     ByteWriter writer;
     record_codec::write_id(writer, message.placement);
     writer.u8(static_cast<std::uint8_t>(message.state));
     writer.boolean(message.accepted);
     writer.boolean(message.duplicate);
     writer.u16(static_cast<std::uint16_t>(message.code));
-    writer.str(message.detail);
+    writer.str(bounded(message.detail, limits));
     writer.u32(message.released_reservations);
     return std::vector<std::byte>(writer.data().begin(), writer.data().end());
 }
@@ -635,13 +638,12 @@ Result<std::vector<std::byte>> encode_cancel_request(const CancelRequestMessage&
 }
 
 Result<std::vector<std::byte>> encode_lifecycle_ack(const LifecycleAckMessage& message, const Limits& limits) {
-    static_cast<void>(limits);
     ByteWriter writer;
     record_codec::write_id(writer, message.placement);
     record_codec::write_id(writer, message.generation);
     writer.u8(static_cast<std::uint8_t>(message.state));
     writer.u16(static_cast<std::uint16_t>(message.code));
-    writer.str(message.detail);
+    writer.str(bounded(message.detail, limits));
     writer.u32(message.released_reservations);
     writer.u32(message.affected);
     return std::vector<std::byte>(writer.data().begin(), writer.data().end());
@@ -655,18 +657,16 @@ Result<std::vector<std::byte>> encode_inspect(const InspectMessage& message, con
 }
 
 Result<std::vector<std::byte>> encode_inspect_reply(const InspectReplyMessage& message, const Limits& limits) {
-    static_cast<void>(limits);
     ByteWriter writer;
-    writer.str(message.subject);
+    writer.str(bounded(message.subject, limits));
     writer.str(message.text);
     return std::vector<std::byte>(writer.data().begin(), writer.data().end());
 }
 
 Result<std::vector<std::byte>> encode_error_message(const ErrorMessage& message, const Limits& limits) {
-    static_cast<void>(limits);
     ByteWriter writer;
     writer.u16(static_cast<std::uint16_t>(message.code));
-    writer.str(message.message);
+    writer.str(bounded(message.message, limits));
     return std::vector<std::byte>(writer.data().begin(), writer.data().end());
 }
 
@@ -678,16 +678,15 @@ Result<std::vector<std::byte>> encode_save_state(const SaveStateMessage& message
 }
 
 Result<std::vector<std::byte>> encode_state_ack(const StateAckMessage& message, const Limits& limits) {
-    static_cast<void>(limits);
     ByteWriter writer;
-    writer.str(message.path);
+    writer.str(bounded(message.path, limits));
     record_codec::write_id(writer, message.epoch);
     writer.u32(message.resources);
     writer.u32(message.requests);
     writer.u32(message.placements);
     writer.u32(message.reservations);
     writer.u16(static_cast<std::uint16_t>(message.code));
-    writer.str(message.detail);
+    writer.str(bounded(message.detail, limits));
     return std::vector<std::byte>(writer.data().begin(), writer.data().end());
 }
 

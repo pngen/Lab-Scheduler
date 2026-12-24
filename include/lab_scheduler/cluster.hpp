@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -95,6 +96,8 @@ public:
     Status call_shutdown(StateAckMessage& reply);
 
     Status send_frame(MessageType type, const std::vector<std::byte>& payload);
+    // Returns the next frame the coordinator pushed, starting with the ones that
+    // arrived while a request was waiting for its reply.
     Result<FrameView> receive(std::vector<std::byte>& storage);
     Result<std::vector<std::byte>> transact(MessageType request_type, const std::vector<std::byte>& payload,
                                             std::vector<std::byte>& storage);
@@ -108,6 +111,7 @@ private:
     Limits limits_{};
     std::uint64_t correlation_ = 0;
     std::vector<std::byte> storage_{};
+    std::deque<std::vector<std::byte>> pushed_{};
 };
 
 struct WorkerConfig {

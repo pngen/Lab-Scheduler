@@ -44,6 +44,45 @@ inline Result<std::uint32_t> option_u32(const std::vector<std::string>& argument
     return value;
 }
 
+// Refuses what a program would otherwise ignore: an unknown or repeated option,
+// an option without its value, and an argument it has no use for.
+inline Status check_options(const std::vector<std::string>& arguments, const std::vector<std::string>& valued,
+                            const std::vector<std::string>& flags, bool allow_positional) {
+    std::vector<std::string> seen;
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const std::string& argument = arguments[i];
+        const bool takes_value = has_flag(valued, argument);
+        if (!takes_value && !has_flag(flags, argument)) {
+            if (allow_positional && !argument.empty() && argument[0] != '-') {
+                continue;
+            }
+            return Status(ErrorCode::InvalidArgument, "unknown argument: " + argument);
+        }
+        if (has_flag(seen, argument)) {
+            return Status(ErrorCode::InvalidArgument, "option given twice: " + argument);
+        }
+        seen.push_back(argument);
+        if (takes_value) {
+            if (i + 1 >= arguments.size() || arguments[i + 1].empty() || arguments[i + 1].rfind("--", 0) == 0) {
+                return Status(ErrorCode::InvalidArgument, "option needs a value: " + argument);
+            }
+            ++i;
+        }
+    }
+    return Status{};
+}
+
+inline Result<std::uint16_t> option_port(const std::vector<std::string>& arguments, const std::string& name) {
+    const Result<std::uint32_t> value = option_u32(arguments, name, 0);
+    if (!value.ok()) {
+        return value.status();
+    }
+    if (value.value() > 65535) {
+        return Status(ErrorCode::InvalidArgument, "port is out of range: " + decimal_u64(value.value()));
+    }
+    return static_cast<std::uint16_t>(value.value());
+}
+
 inline std::vector<std::string> positional_arguments(const std::vector<std::string>& arguments,
                                                      const std::vector<std::string>& valued_options) {
     std::vector<std::string> out;

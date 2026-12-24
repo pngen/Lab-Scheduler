@@ -1,6 +1,7 @@
 #include "engine_internal.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "lab_scheduler/canonical.hpp"
@@ -33,13 +34,41 @@ Result<RecoveryReport> SchedulerEngine::import_state(const DurableState& durable
         return Status(ErrorCode::Busy, "import_state requires an empty scheduler state");
     }
 
+    // Only identities this generator issues move it forward. The identities of
+    // requests, experiments, workers and resources are chosen by callers, and
+    // one near the largest value would leave no room for new ones.
+    IdFloor floor;
+    floor.value = durable.id_counter;
+    for (const PlacementRecord& placement : durable.placements) {
+        floor.observe(placement.id);
+        floor.observe(placement.decision);
+        floor.observe(placement.reservation);
+        floor.observe(placement.lease);
+    }
+    for (const ReservationRecord& reservation : durable.reservations) {
+        floor.observe(reservation.id);
+        floor.observe(reservation.lease);
+        floor.observe(reservation.placement);
+    }
+    constexpr std::uint64_t kLargest = std::numeric_limits<std::uint64_t>::max();
+    if (floor.value == kLargest || durable.epoch.value() == kLargest) {
+        return Status(ErrorCode::CorruptPersistence, "persisted epoch or identity counter leaves no successor");
+    }
+
     RecoveryReport report;
     report.previous_epoch = durable.epoch;
     report.current_epoch = CoordinatorEpoch::from_value(durable.epoch.value() + 1);
     state_->epoch = report.current_epoch;
 
-    IdFloor floor;
-    floor.value = durable.id_counter;
+    for (const RetiredIncarnation& retired : durable.retired_incarnations) {
+        retire_boot(*state_, retired.worker, retired.boot);
+    }
+    for (const ResourceRecord& persisted : durable.resources) {
+        // A lost incarnation stays retired across the restart.
+        if (persisted.lifecycle == ResourceLifecycle::Lost && !persisted.worker.is_null()) {
+            retire_boot(*state_, persisted.worker, persisted.boot);
+        }
+    }
 
     // 1. Rebuild the resource inventory. Static capability records survive;
     //    dynamic availability does not, because a new coordinator cannot prove
@@ -50,7 +79,6 @@ Result<RecoveryReport> SchedulerEngine::import_state(const DurableState& durable
         record.reserved_slots = 0;
         record.generation = ResourceGeneration::from_value(record.generation.value() + 1);
         record.validated_epoch = CoordinatorEpoch{};
-        floor.observe(record.id);
         if (record.worker.is_null()) {
             if (record.lifecycle != ResourceLifecycle::Retired) {
                 record.lifecycle = ResourceLifecycle::Current;
@@ -59,7 +87,7 @@ Result<RecoveryReport> SchedulerEngine::import_state(const DurableState& durable
             record.validated_epoch = state_->epoch;
             record.authority_detail = "coordinator owned static resource restored as current";
         } else {
-            if (record.lifecycle != ResourceLifecycle::Retired) {
+            if (record.lifecycle != ResourceLifecycle::Retired && record.lifecycle != ResourceLifecycle::Lost) {
                 record.lifecycle = ResourceLifecycle::Registered;
             }
             record.dynamic_authoritative = false;
@@ -68,7 +96,11 @@ Result<RecoveryReport> SchedulerEngine::import_state(const DurableState& durable
             report.resources_requiring_revalidation.push_back(record.id);
 
             auto worker = state_->workers.find(record.worker);
-            if (worker == state_->workers.end()) {
+            if (worker != state_->workers.end()) {
+                if (is_retired_boot(*state_, record.worker, worker->second.boot)) {
+                    worker->second.boot = record.boot;
+                }
+            } else {
                 WorkerRecord worker_record;
                 worker_record.id = record.worker;
                 worker_record.boot = record.boot;
@@ -76,8 +108,6 @@ Result<RecoveryReport> SchedulerEngine::import_state(const DurableState& durable
                 ++state_->worker_sequence;
                 worker_record.registration_sequence = state_->worker_sequence;
                 worker_record.detail = "restored from durable state; incarnation is not connected";
-                floor.observe(record.worker);
-                floor.observe(record.boot);
                 state_->workers.emplace(record.worker, worker_record);
             }
         }
@@ -89,10 +119,7 @@ Result<RecoveryReport> SchedulerEngine::import_state(const DurableState& durable
     //    history is preserved.
     for (const StoredRequest& persisted : durable.requests) {
         StoredRequest stored = persisted;
-        floor.observe(stored.request.id);
-        floor.observe(stored.request.experiment);
-        floor.observe(stored.request.experiment_generation);
-        floor.observe(stored.request.trial);
+        state_->request_sequence = std::max(state_->request_sequence, stored.submitted_sequence);
         if (stored.state == RequestState::Placed) {
             stored.state = RequestState::Submitted;
             stored.detail = "placement authority revoked by coordinator restart";
@@ -105,12 +132,10 @@ Result<RecoveryReport> SchedulerEngine::import_state(const DurableState& durable
     // 3. Restore placement history. Live placements are reconciled: their
     //    authority does not survive the coordinator restart.
     for (const PlacementRecord& persisted : durable.placements) {
+        state_->transition_sequence = std::max(state_->transition_sequence, persisted.transition_sequence);
+    }
+    for (const PlacementRecord& persisted : durable.placements) {
         PlacementRecord placement = persisted;
-        floor.observe(placement.id);
-        floor.observe(placement.request);
-        floor.observe(placement.decision);
-        floor.observe(placement.reservation);
-        floor.observe(placement.lease);
         if (placement_state_is_live(placement.state)) {
             placement.state = PlacementState::ReassignmentRequired;
             placement.detail = "coordinator restart revoked placement authority; reassignment required";
@@ -133,9 +158,7 @@ Result<RecoveryReport> SchedulerEngine::import_state(const DurableState& durable
     //    capacity accounting from double counting prior occupancy.
     for (const ReservationRecord& persisted : durable.reservations) {
         ReservationRecord reservation = persisted;
-        floor.observe(reservation.id);
-        floor.observe(reservation.lease);
-        floor.observe(reservation.placement);
+        state_->reservation_sequence = std::max(state_->reservation_sequence, reservation.acquire_sequence);
         if (reservation.state == ReservationState::Active) {
             reservation.state = ReservationState::Revoked;
             reservation.detail = "revoked by coordinator restart";

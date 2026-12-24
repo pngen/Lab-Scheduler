@@ -33,6 +33,11 @@ int main(int argc, char** argv) {
 
     try {
         const std::vector<std::string> valued_options{"--port", "--state"};
+        const lab_scheduler::Status options = lab_scheduler::check_options(arguments, valued_options, {}, true);
+        if (!options.ok()) {
+            std::printf("error %s\n", options.to_string().c_str());
+            return 2;
+        }
         const std::vector<std::string> positional =
             lab_scheduler::positional_arguments(arguments, valued_options);
         if (positional.empty()) {
@@ -60,14 +65,13 @@ int main(int argc, char** argv) {
             return lab_scheduler::validate_durable_state(state.value()).ok() ? 0 : 1;
         }
 
-        const lab_scheduler::Result<std::uint32_t> port =
-            lab_scheduler::option_u32(arguments, "--port", 0);
+        const lab_scheduler::Result<std::uint16_t> port = lab_scheduler::option_port(arguments, "--port");
         if (!port.ok() || port.value() == 0) {
             std::printf("error a coordinator port is required for live inspection\n");
             return 2;
         }
         lab_scheduler::Result<lab_scheduler::CoordinatorClient> client =
-            lab_scheduler::CoordinatorClient::connect(static_cast<std::uint16_t>(port.value()), limits);
+            lab_scheduler::CoordinatorClient::connect(port.value(), limits);
         if (!client.ok()) {
             std::printf("error %s\n", client.status().to_string().c_str());
             return 1;
@@ -110,7 +114,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::printf("%s", text.c_str());
-        return 0;
+        return text.rfind("error ", 0) == 0 ? 1 : 0;
     } catch (const std::exception& error) {
         std::printf("error unhandled exception: %s\n", error.what());
         return 3;

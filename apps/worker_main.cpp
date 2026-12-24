@@ -27,8 +27,13 @@ int main(int argc, char** argv) {
     }
 
     try {
-        const lab_scheduler::Result<std::uint32_t> port =
-            lab_scheduler::option_u32(arguments, "--port", 0);
+        const lab_scheduler::Status options = lab_scheduler::check_options(
+            arguments, {"--port", "--profile", "--boot", "--occupancy", "--authority"}, {"--hold"}, false);
+        if (!options.ok()) {
+            std::printf("error %s\n", options.to_string().c_str());
+            return 2;
+        }
+        const lab_scheduler::Result<std::uint16_t> port = lab_scheduler::option_port(arguments, "--port");
         if (!port.ok() || port.value() == 0) {
             std::printf("error a coordinator port is required\n");
             return 2;
@@ -52,7 +57,7 @@ int main(int argc, char** argv) {
         }
 
         lab_scheduler::WorkerConfig config;
-        config.port = static_cast<std::uint16_t>(port.value());
+        config.port = port.value();
         config.profile = profile;
         config.current_occupancy = occupancy.value();
         config.authority = lab_scheduler::option_value(arguments, "--authority", "lab-scheduler-worker");

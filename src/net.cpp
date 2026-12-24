@@ -1,6 +1,7 @@
 #include "lab_scheduler/net.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -10,8 +11,12 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -33,11 +38,15 @@ int last_error() noexcept { return WSAGetLastError(); }
 
 void close_native(NativeSocket socket) noexcept { closesocket(socket); }
 
+constexpr int kSendFlags = 0;
+using AddressLength = int;
+
+// SO_REUSEADDR would let a second coordinator bind a port that is in use here.
 Status set_reuse(NativeSocket socket) noexcept {
     BOOL enabled = TRUE;
-    if (setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&enabled),
+    if (setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&enabled),
                    static_cast<int>(sizeof(enabled))) != 0) {
-        return Status(ErrorCode::IoFailure, "setsockopt(SO_REUSEADDR) failed");
+        return Status(ErrorCode::IoFailure, "setsockopt(SO_EXCLUSIVEADDRUSE) failed");
     }
     return Status{};
 }
@@ -53,6 +62,13 @@ Status disable_nagle(NativeSocket socket) noexcept {
 #else
 using NativeSocket = int;
 constexpr NativeSocket kInvalid = -1;
+
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+using AddressLength = socklen_t;
 
 int last_error() noexcept { return errno; }
 void close_native(NativeSocket socket) noexcept { ::close(socket); }
@@ -120,6 +136,8 @@ void TcpSocket::shutdown_both() noexcept {
     if (handle_ != kInvalidSocketHandle) {
 #ifdef _WIN32
         static_cast<void>(::shutdown(to_native(handle_), SD_BOTH));
+        // shutdown() does not end a call that is already blocked on the socket.
+        static_cast<void>(CancelIoEx(reinterpret_cast<HANDLE>(to_native(handle_)), nullptr));
 #else
         static_cast<void>(::shutdown(to_native(handle_), SHUT_RDWR));
 #endif
@@ -166,7 +184,7 @@ Status TcpListener::listen_loopback(std::uint16_t port, int backlog) {
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons(port);
-    if (::bind(socket, reinterpret_cast<sockaddr*>(&address), static_cast<int>(sizeof(address))) != 0) {
+    if (::bind(socket, reinterpret_cast<sockaddr*>(&address), static_cast<AddressLength>(sizeof(address))) != 0) {
         close_native(socket);
         return Status(ErrorCode::IoFailure, "bind() failed with error " + decimal_i64(last_error()));
     }
@@ -227,7 +245,7 @@ Result<TcpSocket> connect_loopback(std::uint16_t port, const std::string& host) 
         close_native(socket);
         return Status(ErrorCode::InvalidArgument, "invalid loopback address: " + host);
     }
-    if (::connect(socket, reinterpret_cast<sockaddr*>(&address), static_cast<int>(sizeof(address))) != 0) {
+    if (::connect(socket, reinterpret_cast<sockaddr*>(&address), static_cast<AddressLength>(sizeof(address))) != 0) {
         const int code = last_error();
         close_native(socket);
         return Status(ErrorCode::IoFailure, "connect() failed with error " + decimal_i64(code));
@@ -245,11 +263,11 @@ Status send_all(TcpSocket& socket, std::span<const std::byte> bytes) {
 #ifdef _WIN32
         const int chunk = static_cast<int>(remaining > 1u << 20 ? 1u << 20 : remaining);
         const int sent = ::send(to_native(socket.handle()),
-                                reinterpret_cast<const char*>(bytes.data() + offset), chunk, 0);
+                                reinterpret_cast<const char*>(bytes.data() + offset), chunk, kSendFlags);
 #else
         const ssize_t sent = ::send(to_native(socket.handle()),
                                     reinterpret_cast<const char*>(bytes.data() + offset),
-                                    static_cast<std::size_t>(remaining), 0);
+                                    static_cast<std::size_t>(remaining), kSendFlags);
 #endif
         if (sent <= 0) {
             return Status(ErrorCode::IoFailure, "send() failed with error " + decimal_i64(last_error()));

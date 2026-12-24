@@ -8,14 +8,49 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include "lab_scheduler/canonical.hpp"
 #include "lab_scheduler/codec.hpp"
 #include "lab_scheduler/version.hpp"
 #include "record_codec.hpp"
 
 namespace lab_scheduler {
+namespace {
+
+std::FILE* open_for_writing(const std::string& path) noexcept {
+#ifdef _WIN32
+    std::FILE* file = nullptr;
+    return fopen_s(&file, path.c_str(), "wb") == 0 ? file : nullptr;
+#else
+    return std::fopen(path.c_str(), "wb");
+#endif
+}
+
+// Hands the written bytes to the device, not only to the operating system.
+bool flush_to_device(std::FILE* file) noexcept {
+#ifdef _WIN32
+    return _commit(_fileno(file)) == 0;
+#else
+    return ::fsync(::fileno(file)) == 0;
+#endif
+}
+
+}  // namespace
 
 Result<std::vector<std::byte>> encode_durable_state(const DurableState& state, const Limits& limits) {
+    if (state.resources.size() > limits.max_persistence_records ||
+        state.requests.size() > limits.max_persistence_records ||
+        state.placements.size() > limits.max_persistence_records ||
+        state.reservations.size() > limits.max_persistence_records ||
+        state.retired_incarnations.size() > limits.max_persistence_records) {
+        return Status(ErrorCode::LimitExceeded, "durable record count exceeds the bound the loader accepts");
+    }
     ByteWriter payload;
     payload.u32(kPersistenceFormatVersion);
     record_codec::write_id(payload, state.epoch);
@@ -40,14 +75,21 @@ Result<std::vector<std::byte>> encode_durable_state(const DurableState& state, c
     for (const ReservationRecord& reservation : state.reservations) {
         record_codec::write_reservation(payload, reservation);
     }
+    payload.u32(static_cast<std::uint32_t>(state.retired_incarnations.size()));
+    for (const RetiredIncarnation& retired : state.retired_incarnations) {
+        record_codec::write_id(payload, retired.worker);
+        record_codec::write_id(payload, retired.boot);
+    }
 
     const std::span<const std::byte> body = payload.span();
+    if (body.size() > limits.max_persistence_bytes) {
+        // A larger file would be refused by the next start.
+        return Status(ErrorCode::LimitExceeded, "durable state exceeds the configured persistence bound");
+    }
     std::vector<std::byte> container;
     container.reserve(kPersistenceHeaderSize + body.size());
-    for (const char c : kPersistenceMagic) {
-        container.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
-    }
     ByteWriter header;
+    header.raw(std::as_bytes(std::span<const char>(kPersistenceMagic)));
     header.u32(kPersistenceFormatVersion);
     header.u64(static_cast<std::uint64_t>(body.size()));
     header.u64(fnv1a64(body));
@@ -73,7 +115,7 @@ Result<DurableState> decode_durable_state(std::span<const std::byte> bytes, cons
     if (!status.ok()) {
         return status;
     }
-    if (format != kPersistenceFormatVersion) {
+    if (format < kOldestPersistenceFormatVersion || format > kPersistenceFormatVersion) {
         return Status(ErrorCode::CorruptPersistence, "unsupported persisted container format version");
     }
     std::uint64_t payload_length = 0;
@@ -109,7 +151,7 @@ Result<DurableState> decode_durable_state(std::span<const std::byte> bytes, cons
     if (!status.ok()) {
         return status;
     }
-    if (inner_format != kPersistenceFormatVersion) {
+    if (inner_format != format) {
         return Status(ErrorCode::CorruptPersistence, "unsupported payload format version");
     }
     status = record_codec::read_id(reader, state.epoch);
@@ -186,6 +228,25 @@ Result<DurableState> decode_durable_state(std::span<const std::byte> bytes, cons
         }
         state.reservations.push_back(std::move(reservation));
     }
+    if (inner_format >= 2) {
+        std::uint32_t retired_count = 0;
+        status = reader.count(retired_count, limits.max_persistence_records);
+        if (!status.ok()) {
+            return status;
+        }
+        for (std::uint32_t i = 0; i < retired_count; ++i) {
+            RetiredIncarnation retired;
+            status = record_codec::read_id(reader, retired.worker);
+            if (!status.ok()) {
+                return status;
+            }
+            status = record_codec::read_id(reader, retired.boot);
+            if (!status.ok()) {
+                return status;
+            }
+            state.retired_incarnations.push_back(retired);
+        }
+    }
     status = reader.require_end();
     if (!status.ok()) {
         return status;
@@ -200,38 +261,43 @@ Status save_durable_state(const DurableState& state, const std::string& path, co
         return encoded.status();
     }
     const std::string temporary = path + ".part";
+    std::error_code error;
     {
-        std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-        if (!stream) {
+        std::FILE* file = open_for_writing(temporary);
+        if (file == nullptr) {
             return Status(ErrorCode::IoFailure, "cannot open persistence file for writing: " + temporary);
         }
         const std::vector<std::byte>& bytes = encoded.value();
-        stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        stream.flush();
-        if (!stream) {
+        bool written = std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size() && std::fflush(file) == 0;
+        written = written && (!flush_to_disk || flush_to_device(file));
+        written = std::fclose(file) == 0 && written;
+        if (!written) {
+            std::filesystem::remove(temporary, error);
             return Status(ErrorCode::IoFailure, "failed to write persistence file: " + temporary);
         }
     }
-    if (flush_to_disk) {
-        std::FILE* file = nullptr;
-        if (fopen_s(&file, temporary.c_str(), "rb") == 0 && file != nullptr) {
-            static_cast<void>(std::fseek(file, 0, SEEK_END));
-            static_cast<void>(std::fflush(file));
-            std::fclose(file);
-        }
-    }
-    std::error_code error;
     std::filesystem::rename(temporary, path, error);
     if (error) {
-        error.clear();
-        std::filesystem::remove(path, error);
-        error.clear();
-        std::filesystem::rename(temporary, path, error);
-        if (error) {
-            std::filesystem::remove(temporary, error);
-            return Status(ErrorCode::IoFailure, "failed to replace persistence file: " + path);
+        // The previous state stays in place: it is the only durable one.
+        const std::string reason = error.message();
+        std::filesystem::remove(temporary, error);
+        return Status(ErrorCode::IoFailure, "failed to replace persistence file: " + path + ": " + reason);
+    }
+#ifndef _WIN32
+    if (flush_to_disk) {
+        // The replacement itself is durable once its directory entry is.
+        const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+        const int directory = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY);
+        if (directory < 0) {
+            return Status(ErrorCode::IoFailure, "cannot flush the persistence directory of " + path);
+        }
+        const bool flushed = ::fsync(directory) == 0;
+        ::close(directory);
+        if (!flushed) {
+            return Status(ErrorCode::IoFailure, "cannot flush the persistence directory of " + path);
         }
     }
+#endif
     return Status{};
 }
 

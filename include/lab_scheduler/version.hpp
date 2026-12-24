@@ -15,7 +15,9 @@ inline constexpr std::string_view kVersionString = "1.0.0";
 // Wire protocol version carried by every frame header.
 inline constexpr std::uint32_t kProtocolVersion = 1;
 // Persistence container version written into every state file header.
-inline constexpr std::uint32_t kPersistenceFormatVersion = 1;
+// Version 2 adds the retired worker incarnations; version 1 files still load.
+inline constexpr std::uint32_t kPersistenceFormatVersion = 2;
+inline constexpr std::uint32_t kOldestPersistenceFormatVersion = 1;
 
 std::string version_banner();
 std::string version_string();

@@ -387,8 +387,8 @@ can never become authoritative, and concurrent saves are serialized.
 
 Persisted state contains the coordinator epoch, policy, id counter, logical
 resource identities with their static capability records, scheduling requests,
-placement history and the reservation ledger. It deliberately does not restore
-dynamic availability as current.
+placement history, the reservation ledger and the retired worker incarnations.
+It deliberately does not restore dynamic availability as current.
 
 On coordinator restart:
 

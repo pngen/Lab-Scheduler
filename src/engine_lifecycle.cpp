@@ -90,7 +90,7 @@ Result<PlacementRecord> SchedulerEngine::mark_assigned(PlacementId placement, Pl
     if (!(record.generation == generation)) {
         return Status(ErrorCode::StalePlacement, "placement generation does not match the current generation");
     }
-    if (!worker_boot.is_null() && !(record.worker_boot == worker_boot)) {
+    if (!(record.worker_boot == worker_boot)) {
         return Status(ErrorCode::StaleWorker, "placement is not bound to this worker incarnation");
     }
     if (!placement_state_is_live(record.state)) {
@@ -130,7 +130,7 @@ Result<PlacementRecord> SchedulerEngine::mark_running(PlacementId placement, Pla
     if (!(record.generation == generation)) {
         return Status(ErrorCode::StalePlacement, "placement generation does not match the current generation");
     }
-    if (!worker_boot.is_null() && !(record.worker_boot == worker_boot)) {
+    if (!(record.worker_boot == worker_boot)) {
         return Status(ErrorCode::StaleWorker, "placement is not bound to this worker incarnation");
     }
     if (!placement_state_is_live(record.state)) {
@@ -214,17 +214,19 @@ CompletionOutcome SchedulerEngine::report_completion(const CompletionClaim& clai
         }
         return outcome;
     }
-    if (!claim.worker_boot.is_null() && !(claim.worker_boot == placement.worker_boot)) {
+    if (!(claim.worker_boot == placement.worker_boot)) {
         outcome.status = Status(ErrorCode::StaleWorker, "completion arrives from a stale worker incarnation");
         outcome.state = placement.state;
         return outcome;
     }
-    if (!claim.resources.empty()) {
-        if (claim.resources.size() != placement.resources.size()) {
-            outcome.status = Status(ErrorCode::Unauthorized, "completion names the wrong resource set");
-            outcome.state = placement.state;
-            return outcome;
-        }
+    // A claim that leaves the resources or their generations out proves nothing
+    // about them, so it is refused like one that names the wrong ones.
+    if (claim.resources.size() != placement.resources.size()) {
+        outcome.status = Status(ErrorCode::Unauthorized, "completion names the wrong resource set");
+        outcome.state = placement.state;
+        return outcome;
+    }
+    {
         std::vector<ResourceId> claimed(claim.resources);
         std::vector<ResourceId> bound;
         bound.reserve(placement.resources.size());
@@ -239,26 +241,24 @@ CompletionOutcome SchedulerEngine::report_completion(const CompletionClaim& clai
             return outcome;
         }
     }
-    if (!claim.resource_generations.empty()) {
-        if (claim.resource_generations.size() != placement.resources.size()) {
-            outcome.status = Status(ErrorCode::Unauthorized, "completion carries the wrong number of generations");
+    if (claim.resource_generations.size() != claim.resources.size()) {
+        outcome.status = Status(ErrorCode::Unauthorized, "completion carries the wrong number of generations");
+        outcome.state = placement.state;
+        return outcome;
+    }
+    // A generation belongs to the resource the claim names at the same position.
+    for (std::size_t i = 0; i < claim.resources.size(); ++i) {
+        const auto resource = state_->resources.find(claim.resources[i]);
+        if (resource == state_->resources.end()) {
+            outcome.status = Status(ErrorCode::ResourceLost, "a bound resource is no longer registered");
             outcome.state = placement.state;
             return outcome;
         }
-        for (std::size_t i = 0; i < placement.resources.size(); ++i) {
-            const auto resource = state_->resources.find(placement.resources[i].resource);
-            if (resource == state_->resources.end()) {
-                outcome.status = Status(ErrorCode::ResourceLost, "a bound resource is no longer registered");
-                outcome.state = placement.state;
-                return outcome;
-            }
-            if (!(resource->second.generation == claim.resource_generations[i])) {
-                outcome.status = Status(ErrorCode::StaleResource,
-                                        "completion observes a stale resource generation on " +
-                                            placement.resources[i].resource.to_string());
-                outcome.state = placement.state;
-                return outcome;
-            }
+        if (!(resource->second.generation == claim.resource_generations[i])) {
+            outcome.status = Status(ErrorCode::StaleResource, "completion observes a stale resource generation on " +
+                                                                  claim.resources[i].to_string());
+            outcome.state = placement.state;
+            return outcome;
         }
     }
     const auto reservation = state_->reservations.find(placement.reservation);
@@ -406,12 +406,13 @@ Result<ReassignmentReport> SchedulerEngine::reassign_placement(PlacementId place
     if (!generation.is_null() && !(record.generation == generation)) {
         return Status(ErrorCode::StalePlacement, "reassignment names a superseded placement generation");
     }
-    if (placement_state_is_live(record.state)) {
-        const ReservationId reservation = record.reservation;
-        terminate_placement(*state_, record, PlacementState::ReassignmentRequired,
-                            reason.empty() ? std::string("reassigned by controller") : reason);
-        report.revoked_reservations.push_back(reservation);
-    } else if (record.state != PlacementState::ReassignmentRequired) {
+    // Every refusal below comes before the placement is revoked: a refused
+    // reassignment must not take the authority of running work away.
+    if (state_->shutting_down) {
+        return Status(ErrorCode::ShuttingDown, "coordinator is shutting down: reassignment is rejected");
+    }
+    const bool live = placement_state_is_live(record.state);
+    if (!live && record.state != PlacementState::ReassignmentRequired) {
         return Status(ErrorCode::StalePlacement,
                       std::string("placement cannot be reassigned from state ") +
                           std::string(placement_state_name(record.state)));
@@ -435,6 +436,9 @@ Result<ReassignmentReport> SchedulerEngine::reassign_placement(PlacementId place
         case RequestState::Failed:
             return Status(ErrorCode::StalePlacement, "the scheduling request already finished; reassignment refused");
         case RequestState::Placed:
+            if (live && stored->second.current_placement == record.id) {
+                break;
+            }
             return Status(ErrorCode::StalePlacement,
                           "the scheduling request already holds a current placement; reassignment refused");
         case RequestState::Submitted:
@@ -456,7 +460,8 @@ Result<ReassignmentReport> SchedulerEngine::reassign_placement(PlacementId place
         const auto current = state_->unit_current.find(unit);
         if (current != state_->unit_current.end()) {
             const auto holder = state_->placements.find(current->second);
-            if (holder != state_->placements.end() && placement_state_is_live(holder->second.state)) {
+            if (holder != state_->placements.end() && !(holder->first == record.id) &&
+                placement_state_is_live(holder->second.state)) {
                 return Status(ErrorCode::Busy, "a placement is already current for this scheduling unit: " +
                                                    holder->second.id.to_string());
             }
@@ -465,6 +470,16 @@ Result<ReassignmentReport> SchedulerEngine::reassign_placement(PlacementId place
     if (record.reassignment_count >= stored->second.request.max_reassignments) {
         return Status(ErrorCode::ReassignmentRequired,
                       "reassignment budget exhausted for this placement");
+    }
+    status = check_commit_bounds(*state_, config_.limits, live ? 1 : 0);
+    if (!status.ok()) {
+        return status;
+    }
+    if (live) {
+        const ReservationId reservation = record.reservation;
+        terminate_placement(*state_, record, PlacementState::ReassignmentRequired,
+                            reason.empty() ? std::string("reassigned by controller") : reason);
+        report.revoked_reservations.push_back(reservation);
     }
 
     const PlacementGeneration next_generation =
@@ -532,7 +547,7 @@ Result<ReassignmentReport> SchedulerEngine::preempt_placement(PlacementId placem
         report.status = Status{};
         return report;
     }
-    if (record.reassignment_count >= stored->second.request.max_reassignments) {
+    if (record.reassignment_count >= stored->second.request.max_reassignments || state_->shutting_down) {
         report.status = Status{};
         return report;
     }
@@ -540,7 +555,11 @@ Result<ReassignmentReport> SchedulerEngine::preempt_placement(PlacementId placem
     Result<Decision> decision = schedule_locked(*state_, config_, ids_, stored->second, next_generation,
                                                 record.reassignment_count + 1);
     if (!decision.ok()) {
-        return decision.status();
+        // The preemption itself took effect; only the replacement is missing.
+        report.decision.failure = decision.code();
+        report.decision.failure_detail = decision.message();
+        report.status = Status{};
+        return report;
     }
     report.decision = decision.value();
     if (report.decision.outcome == DecisionOutcome::Placed) {

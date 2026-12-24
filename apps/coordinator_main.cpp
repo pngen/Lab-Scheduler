@@ -26,14 +26,19 @@ int main(int argc, char** argv) {
     }
 
     try {
-        const lab_scheduler::Result<std::uint32_t> port =
-            lab_scheduler::option_u32(arguments, "--port", 0);
+        const lab_scheduler::Status options =
+            lab_scheduler::check_options(arguments, {"--port", "--state"}, {"--no-persist", "--quiet"}, false);
+        if (!options.ok()) {
+            std::printf("error %s\n", options.to_string().c_str());
+            return 2;
+        }
+        const lab_scheduler::Result<std::uint16_t> port = lab_scheduler::option_port(arguments, "--port");
         if (!port.ok()) {
             std::printf("error %s\n", port.status().to_string().c_str());
             return 2;
         }
         lab_scheduler::CoordinatorConfig config;
-        config.port = static_cast<std::uint16_t>(port.value());
+        config.port = port.value();
         config.state_path = lab_scheduler::option_value(arguments, "--state");
         config.persist_on_mutation = !lab_scheduler::has_flag(arguments, "--no-persist");
         const bool quiet = lab_scheduler::has_flag(arguments, "--quiet");

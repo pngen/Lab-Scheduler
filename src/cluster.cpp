@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <exception>
-#include <fstream>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -34,9 +37,24 @@ namespace {
 struct Peer {
     TcpSocket socket{};
     mutable std::mutex write_mutex{};
+    std::mutex handle_mutex{};
     WorkerId worker{};
     WorkerBootId boot{};
     bool is_worker = false;
+
+    // Ends the connection for the thread that reads it. The socket itself is
+    // released by that thread only, once nobody is writing to it.
+    void interrupt() {
+        const std::lock_guard<std::mutex> guard(handle_mutex);
+        socket.shutdown_both();
+    }
+
+    void close() {
+        interrupt();
+        const std::lock_guard<std::mutex> write_guard(write_mutex);
+        const std::lock_guard<std::mutex> guard(handle_mutex);
+        socket.close();
+    }
 
     Status send(MessageType type, std::uint64_t correlation, std::uint64_t epoch,
                 const std::vector<std::byte>& payload) {
@@ -208,6 +226,31 @@ struct CoordinatorServer::Impl {
         peers.push_back(peer);
     }
 
+    // Binds a connection to one worker incarnation. A connection keeps its first
+    // identity, and an incarnation has one connection: the end of a second one
+    // would otherwise revoke the authority of the running worker.
+    Status claim_worker(const std::shared_ptr<Peer>& claimant, WorkerId worker, WorkerBootId boot) {
+        const std::lock_guard<std::mutex> guard(peers_mutex);
+        if (claimant->is_worker && (claimant->worker != worker || claimant->boot != boot)) {
+            return Status(ErrorCode::Unauthorized, "this connection already belongs to another worker incarnation");
+        }
+        for (const std::weak_ptr<Peer>& entry : peers) {
+            const std::shared_ptr<Peer> peer = entry.lock();
+            if (peer && peer != claimant && peer->is_worker && peer->worker == worker && peer->boot == boot) {
+                return Status(ErrorCode::Busy, "this worker incarnation is already connected");
+            }
+        }
+        claimant->worker = worker;
+        claimant->boot = boot;
+        claimant->is_worker = true;
+        return Status{};
+    }
+
+    void release_worker(const std::shared_ptr<Peer>& claimant) {
+        const std::lock_guard<std::mutex> guard(peers_mutex);
+        claimant->is_worker = false;
+    }
+
     std::shared_ptr<Peer> find_worker_peer(WorkerId worker, WorkerBootId boot) {
         const std::lock_guard<std::mutex> guard(peers_mutex);
         for (const std::weak_ptr<Peer>& entry : peers) {
@@ -272,37 +315,48 @@ Result<CoordinatorStatus> CoordinatorServer::start(const CoordinatorConfig& conf
     state_path_ = config.state_path;
     engine_ = std::make_unique<SchedulerEngine>(engine_config);
 
+    static_cast<void>(network_runtime());
+    impl_->config = config;
+    // The port is claimed first: a coordinator that cannot serve must not
+    // advance the epoch and revoke the placements of the one that does.
+    Status listen_status = impl_->listener.listen_loopback(config.port, 64);
+    if (!listen_status.ok()) {
+        return listen_status;
+    }
+    const auto refuse = [this](Status reason) {
+        impl_->listener.close();
+        return Result<CoordinatorStatus>(std::move(reason));
+    };
+
     CoordinatorStatus status;
     if (!config.state_path.empty()) {
-        const std::ifstream existing(config.state_path, std::ios::binary);
-        if (existing.good()) {
+        std::error_code error;
+        const bool present = std::filesystem::exists(config.state_path, error);
+        if (error) {
+            // An unreadable state is not a missing one: starting empty would
+            // overwrite it.
+            return refuse(Status(ErrorCode::IoFailure, "cannot examine the persistence file " + config.state_path +
+                                                           ": " + error.message()));
+        }
+        if (present) {
             Result<DurableState> durable = load_durable_state(config.state_path, config.limits);
             if (!durable.ok()) {
-                return durable.status();
+                return refuse(durable.status());
             }
             Result<RecoveryReport> recovery = engine_->import_state(durable.value());
             if (!recovery.ok()) {
-                return recovery.status();
+                return refuse(recovery.status());
             }
             status.recovered = true;
             status.recovery = recovery.value();
         }
-    }
-
-    static_cast<void>(network_runtime());
-    impl_->config = config;
-    if (!config.state_path.empty()) {
         // The epoch this start advanced to is made durable before anything is
         // served: a coordinator that stops before its first mutation must not
         // let the next start issue the same epoch again.
         const Status persisted = save_state();
         if (!persisted.ok()) {
-            return persisted;
+            return refuse(persisted);
         }
-    }
-    Status listen_status = impl_->listener.listen_loopback(config.port, 64);
-    if (!listen_status.ok()) {
-        return listen_status;
     }
     status.port = impl_->listener.bound_port();
     status.epoch = engine_->epoch();
@@ -327,6 +381,10 @@ void CoordinatorServer::request_shutdown() {
         return;
     }
     const bool already_requested = impl_->shutdown_requested.exchange(true);
+    if (!already_requested && engine_) {
+        // Requests that are still being served must not place new work.
+        static_cast<void>(engine_->begin_shutdown());
+    }
     if (already_requested || !impl_->listener.valid()) {
         return;
     }
@@ -351,9 +409,11 @@ Status CoordinatorServer::run() {
         std::string peer_text;
         Result<TcpSocket> accepted = impl_->listener.accept_one(peer_text);
         if (!accepted.ok()) {
-            if (impl_->shutdown_requested.load()) {
+            if (impl_->shutdown_requested.load() || !impl_->listener.valid()) {
                 break;
             }
+            // A failure that persists must not turn this loop into a busy one.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
         auto peer = std::make_shared<Peer>();
@@ -397,16 +457,33 @@ Status CoordinatorServer::run() {
                         const FrameView view = frame.value();
                         const std::uint64_t correlation = view.correlation_id;
 
+                        // The reply is sent once the change it acknowledges is
+                        // durable. Every request gets exactly one.
+                        MessageType outgoing_type = MessageType::Error;
+                        std::vector<std::byte> outgoing;
                         auto reply_error = [&](ErrorCode code, const std::string& message) {
                             ErrorMessage error;
                             error.code = code;
                             error.message = message;
+                            outgoing_type = MessageType::Error;
                             Result<std::vector<std::byte>> payload = encode_error_message(error, limits);
-                            if (payload.ok()) {
-                                static_cast<void>(peer->send(MessageType::Error, correlation,
-                                                             engine.epoch().value(), payload.value()));
-                            }
+                            outgoing = payload.ok() ? payload.take() : std::vector<std::byte>{};
                         };
+                        auto respond = [&](MessageType type, Result<std::vector<std::byte>> payload) {
+                            if (!payload.ok()) {
+                                reply_error(payload.code(), payload.message());
+                                return;
+                            }
+                            if (payload.value().size() + kFrameHeaderSize > limits.max_frame_size) {
+                                reply_error(ErrorCode::ResourceExhausted, "the reply exceeds the configured frame size");
+                                return;
+                            }
+                            outgoing_type = type;
+                            outgoing = payload.take();
+                        };
+                        std::optional<Decision> assignment_due;
+                        std::string assignment_workload;
+                        bool stop_requested = false;
 
                         auto push_assignment = [&](const Decision& decision, const std::string& workload) {
                             if (decision.outcome != DecisionOutcome::Placed ||
@@ -436,30 +513,29 @@ Status CoordinatorServer::run() {
                                     reply_error(hello.code(), hello.message());
                                     break;
                                 }
+                                const Status claimed =
+                                    impl_->claim_worker(peer, hello.value().worker, hello.value().boot);
+                                if (!claimed.ok()) {
+                                    reply_error(claimed.code, claimed.message);
+                                    break;
+                                }
                                 const ResourceLossReport connected =
                                     engine.worker_connected(hello.value().worker, hello.value().boot);
                                 if (!connected.status.ok()) {
                                     // A retired incarnation is not admitted as a worker.
+                                    if (!announced_worker) {
+                                        impl_->release_worker(peer);
+                                    }
                                     reply_error(connected.status.code, connected.status.message);
                                     break;
                                 }
-                                {
-                                    // Other connection threads read these fields
-                                    // under the peers lock.
-                                    const std::lock_guard<std::mutex> peers_guard(impl_->peers_mutex);
-                                    peer->worker = hello.value().worker;
-                                    peer->boot = hello.value().boot;
-                                    peer->is_worker = true;
-                                }
                                 announced_worker = true;
+                                mutated = connected.incarnation_adopted;
                                 HelloAckMessage ack;
                                 ack.epoch = engine.epoch();
                                 ack.coordinator = impl_->config.coordinator_name;
                                 Result<std::vector<std::byte>> payload = encode_hello_ack(ack, limits);
-                                if (payload.ok()) {
-                                    static_cast<void>(peer->send(MessageType::HelloAck, correlation,
-                                                                 engine.epoch().value(), payload.value()));
-                                }
+                                respond(MessageType::HelloAck, std::move(payload));
                                 break;
                             }
                             case MessageType::RegisterResource:
@@ -469,12 +545,24 @@ Status CoordinatorServer::run() {
                                     reply_error(message.code(), message.message());
                                     break;
                                 }
+                                // The end of this connection is what revokes the
+                                // authority of an incarnation, so only its own
+                                // connection may establish it.
+                                const ResourceAdvertisement& advertised = message.value().advertisement;
+                                if (!advertised.worker.is_null() &&
+                                    (!announced_worker || advertised.worker != peer->worker ||
+                                     advertised.boot != peer->boot)) {
+                                    reply_error(ErrorCode::Unauthorized,
+                                                "the resource belongs to a worker incarnation that did not announce "
+                                                "itself on this connection");
+                                    break;
+                                }
                                 Result<ResourceRecord> result =
                                     view.type == MessageType::RegisterResource
-                                        ? engine.register_resource(message.value().advertisement)
-                                        : engine.publish_resource_state(message.value().advertisement);
+                                        ? engine.register_resource(advertised)
+                                        : engine.publish_resource_state(advertised);
                                 ResourceAckMessage ack;
-                                ack.resource = message.value().advertisement.id;
+                                ack.resource = advertised.id;
                                 if (result.ok()) {
                                     ack.generation = result.value().generation;
                                     ack.lifecycle = result.value().lifecycle;
@@ -484,10 +572,7 @@ Status CoordinatorServer::run() {
                                     ack.detail = result.message();
                                 }
                                 Result<std::vector<std::byte>> payload = encode_resource_ack(ack, limits);
-                                if (payload.ok()) {
-                                    static_cast<void>(peer->send(MessageType::ResourceAck, correlation,
-                                                                 engine.epoch().value(), payload.value()));
-                                }
+                                respond(MessageType::ResourceAck, std::move(payload));
                                 break;
                             }
                             case MessageType::RetireResource: {
@@ -509,10 +594,7 @@ Status CoordinatorServer::run() {
                                     ack.detail = result.message();
                                 }
                                 Result<std::vector<std::byte>> payload = encode_resource_ack(ack, limits);
-                                if (payload.ok()) {
-                                    static_cast<void>(peer->send(MessageType::ResourceAck, correlation,
-                                                                 engine.epoch().value(), payload.value()));
-                                }
+                                respond(MessageType::ResourceAck, std::move(payload));
                                 break;
                             }
                             case MessageType::ScheduleRequest: {
@@ -539,12 +621,16 @@ Status CoordinatorServer::run() {
                                     reply.failure_detail = decision.message();
                                 }
                                 Result<std::vector<std::byte>> payload = encode_decision(reply, limits);
-                                if (payload.ok()) {
-                                    static_cast<void>(peer->send(MessageType::Decision, correlation,
-                                                                 engine.epoch().value(), payload.value()));
+                                if (payload.ok() &&
+                                    payload.value().size() + kFrameHeaderSize > limits.max_frame_size) {
+                                    // The decision itself always reaches the caller.
+                                    reply.explanation = "explanation exceeds the frame size; inspect the decision\n";
+                                    payload = encode_decision(reply, limits);
                                 }
+                                respond(MessageType::Decision, std::move(payload));
                                 if (decision.ok()) {
-                                    push_assignment(decision.value(), message.value().request.workload);
+                                    assignment_due = decision.take();
+                                    assignment_workload = message.value().request.workload;
                                 }
                                 break;
                             }
@@ -576,10 +662,7 @@ Status CoordinatorServer::run() {
                                     ack.detail = result.message();
                                 }
                                 Result<std::vector<std::byte>> payload = encode_lifecycle_ack(ack, limits);
-                                if (payload.ok()) {
-                                    static_cast<void>(peer->send(MessageType::LifecycleAck, correlation,
-                                                                 engine.epoch().value(), payload.value()));
-                                }
+                                respond(MessageType::LifecycleAck, std::move(payload));
                                 break;
                             }
                             case MessageType::Completion: {
@@ -600,10 +683,7 @@ Status CoordinatorServer::run() {
                                     static_cast<std::uint32_t>(outcome.released_reservations.size());
                                 mutated = outcome.accepted;
                                 Result<std::vector<std::byte>> payload = encode_completion_ack(ack, limits);
-                                if (payload.ok()) {
-                                    static_cast<void>(peer->send(MessageType::CompletionAck, correlation,
-                                                                 engine.epoch().value(), payload.value()));
-                                }
+                                respond(MessageType::CompletionAck, std::move(payload));
                                 break;
                             }
                             case MessageType::CancelPlacement: {
@@ -626,10 +706,7 @@ Status CoordinatorServer::run() {
                                     static_cast<std::uint32_t>(report.released_reservations.size());
                                 mutated = report.status.ok();
                                 Result<std::vector<std::byte>> payload = encode_lifecycle_ack(ack, limits);
-                                if (payload.ok()) {
-                                    static_cast<void>(peer->send(MessageType::LifecycleAck, correlation,
-                                                                 engine.epoch().value(), payload.value()));
-                                }
+                                respond(MessageType::LifecycleAck, std::move(payload));
                                 break;
                             }
                             case MessageType::CancelRequest: {
@@ -649,10 +726,7 @@ Status CoordinatorServer::run() {
                                 ack.affected = static_cast<std::uint32_t>(report.cancelled_placements.size());
                                 mutated = report.status.ok();
                                 Result<std::vector<std::byte>> payload = encode_lifecycle_ack(ack, limits);
-                                if (payload.ok()) {
-                                    static_cast<void>(peer->send(MessageType::LifecycleAck, correlation,
-                                                                 engine.epoch().value(), payload.value()));
-                                }
+                                respond(MessageType::LifecycleAck, std::move(payload));
                                 break;
                             }
                             case MessageType::Reassign:
@@ -694,12 +768,15 @@ Status CoordinatorServer::run() {
                                     ack.detail = report.message();
                                 }
                                 Result<std::vector<std::byte>> payload = encode_lifecycle_ack(ack, limits);
-                                if (payload.ok()) {
-                                    static_cast<void>(peer->send(MessageType::LifecycleAck, correlation,
-                                                                 engine.epoch().value(), payload.value()));
-                                }
-                                if (report.ok() && report.value().status.ok()) {
-                                    push_assignment(report.value().decision, std::string());
+                                respond(MessageType::LifecycleAck, std::move(payload));
+                                if (report.ok() && report.value().status.ok() &&
+                                    !report.value().new_placement.is_null()) {
+                                    assignment_due = report.value().decision;
+                                    Result<StoredRequest> stored =
+                                        engine.get_request(assignment_due->placement.request);
+                                    if (stored.ok()) {
+                                        assignment_workload = stored.value().request.workload;
+                                    }
                                 }
                                 break;
                             }
@@ -714,10 +791,7 @@ Status CoordinatorServer::run() {
                                 reply.text = inspect_subject(engine, message.value().subject,
                                                              impl_->config.limits);
                                 Result<std::vector<std::byte>> payload = encode_inspect_reply(reply, limits);
-                                if (payload.ok()) {
-                                    static_cast<void>(peer->send(MessageType::InspectReply, correlation,
-                                                                 engine.epoch().value(), payload.value()));
-                                }
+                                respond(MessageType::InspectReply, std::move(payload));
                                 break;
                             }
                             case MessageType::SaveState: {
@@ -741,10 +815,7 @@ Status CoordinatorServer::run() {
                                 ack.code = saved.code;
                                 ack.detail = saved.message;
                                 Result<std::vector<std::byte>> payload = encode_state_ack(ack, limits);
-                                if (payload.ok()) {
-                                    static_cast<void>(peer->send(MessageType::StateAck, correlation,
-                                                                 engine.epoch().value(), payload.value()));
-                                }
+                                respond(MessageType::StateAck, std::move(payload));
                                 break;
                             }
                             case MessageType::DisconnectWorker: {
@@ -766,33 +837,20 @@ Status CoordinatorServer::run() {
                                 ack.detail = report.status.ok() ? report.detail : report.status.message;
                                 mutated = report.status.ok();
                                 Result<std::vector<std::byte>> payload = encode_state_ack(ack, limits);
-                                if (payload.ok()) {
-                                    static_cast<void>(peer->send(MessageType::StateAck, correlation,
-                                                                 engine.epoch().value(), payload.value()));
-                                }
+                                respond(MessageType::StateAck, std::move(payload));
                                 break;
                             }
                             case MessageType::Shutdown: {
+                                if (!view.payload.empty()) {
+                                    reply_error(ErrorCode::ProtocolError, "trailing bytes after payload");
+                                    break;
+                                }
                                 StateAckMessage ack;
                                 ack.epoch = engine.epoch();
                                 ack.detail = "coordinator shutting down";
                                 Result<std::vector<std::byte>> payload = encode_state_ack(ack, limits);
-                                if (payload.ok()) {
-                                    static_cast<void>(peer->send(MessageType::ShutdownAck, correlation,
-                                                                 engine.epoch().value(), payload.value()));
-                                }
-                                for (const std::shared_ptr<Peer>& worker_peer : impl_->worker_peers()) {
-                                    StateAckMessage worker_ack;
-                                    worker_ack.detail = "coordinator shutting down";
-                                    Result<std::vector<std::byte>> worker_payload =
-                                        encode_state_ack(worker_ack, limits);
-                                    if (worker_payload.ok()) {
-                                        static_cast<void>(worker_peer->send(MessageType::Shutdown, 0,
-                                                                            engine.epoch().value(),
-                                                                            worker_payload.value()));
-                                    }
-                                }
-                                request_shutdown();
+                                respond(MessageType::ShutdownAck, std::move(payload));
+                                stop_requested = true;
                                 break;
                             }
                             default:
@@ -803,41 +861,78 @@ Status CoordinatorServer::run() {
                         }
                         if (mutated && impl_->config.persist_on_mutation &&
                             !impl_->config.state_path.empty()) {
-                            static_cast<void>(save_state());
+                            const Status saved = save_state();
+                            if (!saved.ok()) {
+                                // Never acknowledge what a restart would forget,
+                                // and never start work whose placement it would.
+                                if (assignment_due.has_value() &&
+                                    assignment_due->outcome == DecisionOutcome::Placed) {
+                                    static_cast<void>(engine.cancel_placement(
+                                        assignment_due->placement.id, assignment_due->placement.generation,
+                                        engine.epoch(), "withdrawn: the placement could not be saved"));
+                                }
+                                assignment_due.reset();
+                                reply_error(ErrorCode::IoFailure, "the change is not durable: " + saved.message);
+                            }
+                        }
+                        static_cast<void>(
+                            peer->send(outgoing_type, correlation, engine.epoch().value(), outgoing));
+                        if (assignment_due.has_value()) {
+                            push_assignment(*assignment_due, assignment_workload);
+                        }
+                        if (stop_requested) {
+                            for (const std::shared_ptr<Peer>& worker_peer : impl_->worker_peers()) {
+                                StateAckMessage worker_ack;
+                                worker_ack.detail = "coordinator shutting down";
+                                Result<std::vector<std::byte>> worker_payload =
+                                    encode_state_ack(worker_ack, limits);
+                                if (worker_payload.ok()) {
+                                    static_cast<void>(worker_peer->send(MessageType::Shutdown, 0,
+                                                                        engine.epoch().value(),
+                                                                        worker_payload.value()));
+                                }
+                            }
+                            request_shutdown();
                         }
                     }
-
-                    if (announced_worker && !peer->worker.is_null() && !peer->boot.is_null()) {
-                        static_cast<void>(engine.mark_worker_lost(peer->worker, peer->boot,
-                                                                  "worker connection ended"));
-                        if (impl_->config.persist_on_mutation && !impl_->config.state_path.empty()) {
-                            static_cast<void>(save_state());
-                        }
-                    }
-                    finished->store(true);
-                    peer->socket.close();
                 } catch (const std::exception& error) {
                     std::fprintf(stderr, "coordinator connection failed: %s\n", error.what());
                     std::fflush(stderr);
-                    finished->store(true);
-                    peer->socket.close();
                 } catch (...) {
                     std::fprintf(stderr, "coordinator connection failed: unknown exception\n");
                     std::fflush(stderr);
-                    finished->store(true);
-                    peer->socket.close();
                 }
+                // However the connection ended, its worker incarnation is gone.
+                try {
+                    if (announced_worker) {
+                        const ResourceLossReport lost =
+                            engine.mark_worker_lost(peer->worker, peer->boot, "worker connection ended");
+                        if (lost.status.ok() && impl_->config.persist_on_mutation &&
+                            !impl_->config.state_path.empty()) {
+                            const Status saved = save_state();
+                            if (!saved.ok()) {
+                                std::fprintf(stderr, "coordinator could not save its state: %s\n",
+                                             saved.message.c_str());
+                                std::fflush(stderr);
+                            }
+                        }
+                    }
+                } catch (...) {
+                    std::fprintf(stderr, "coordinator could not record the end of a worker connection\n");
+                    std::fflush(stderr);
+                }
+                peer->close();
+                finished->store(true);
             });
             threads.push_back(std::move(connection));
         }
     }
 
-    // Shutdown: stop accepting, then close every peer (workers and clients
-    // alike) so its thread can end.
+    // Shutdown: stop accepting, then interrupt every peer (workers and clients
+    // alike) so its thread can end and release the socket.
     impl_->listener.close();
     for (const std::shared_ptr<Peer>& peer : impl_->all_peers()) {
-        peer->socket.shutdown_both();
-        peer->socket.close();
+        peer->interrupt();
     }
     {
         const std::lock_guard<std::mutex> guard(impl_->threads_mutex);
@@ -849,7 +944,7 @@ Status CoordinatorServer::run() {
         impl_->threads.clear();
     }
     if (!impl_->config.state_path.empty()) {
-        static_cast<void>(save_state());
+        return save_state();
     }
     return Status{};
 }
@@ -869,26 +964,96 @@ Result<CoordinatorClient> CoordinatorClient::connect(std::uint16_t port, Limits 
     return client;
 }
 
+namespace {
+
+// The coordinator pushes these on its own; they never answer a request.
+bool is_pushed(MessageType type) noexcept { return type == MessageType::Assign || type == MessageType::Shutdown; }
+
+MessageType reply_type_of(MessageType request) noexcept {
+    switch (request) {
+        case MessageType::Hello:
+            return MessageType::HelloAck;
+        case MessageType::RegisterResource:
+        case MessageType::PublishState:
+        case MessageType::RetireResource:
+            return MessageType::ResourceAck;
+        case MessageType::ScheduleRequest:
+            return MessageType::Decision;
+        case MessageType::Completion:
+            return MessageType::CompletionAck;
+        case MessageType::Inspect:
+            return MessageType::InspectReply;
+        case MessageType::SaveState:
+        case MessageType::DisconnectWorker:
+            return MessageType::StateAck;
+        case MessageType::Shutdown:
+            return MessageType::ShutdownAck;
+        default:
+            return MessageType::LifecycleAck;
+    }
+}
+
+}  // namespace
+
 Status CoordinatorClient::send_frame(MessageType type, const std::vector<std::byte>& payload) {
     return lab_scheduler::send_frame(socket_, type, next_correlation(), 0, payload);
 }
 
 Result<FrameView> CoordinatorClient::receive(std::vector<std::byte>& storage) {
+    if (!pushed_.empty()) {
+        storage = std::move(pushed_.front());
+        pushed_.pop_front();
+        return decode_frame(std::span<const std::byte>(storage.data(), storage.size()), limits_);
+    }
     return receive_frame(socket_, limits_, storage);
 }
 
 Result<std::vector<std::byte>> CoordinatorClient::transact(MessageType request_type,
                                                            const std::vector<std::byte>& payload,
                                                            std::vector<std::byte>& storage) {
-    Status status = send_frame(request_type, payload);
+    const std::uint64_t correlation = next_correlation();
+    // After a failed exchange the position in the stream is unknown: the next
+    // request must not read what belongs to this one.
+    const auto abandon = [this](Status status) {
+        close();
+        return Result<std::vector<std::byte>>(std::move(status));
+    };
+    Status status = lab_scheduler::send_frame(socket_, request_type, correlation, 0, payload);
     if (!status.ok()) {
-        return status;
+        return abandon(std::move(status));
     }
-    Result<FrameView> frame = receive(storage);
-    if (!frame.ok()) {
-        return frame.status();
+    for (;;) {
+        Result<FrameView> frame = receive_frame(socket_, limits_, storage);
+        if (!frame.ok()) {
+            return abandon(frame.status());
+        }
+        const FrameView& view = frame.value();
+        if (is_pushed(view.type)) {
+            if (pushed_.size() >= limits_.max_inflight_assignments) {
+                return abandon(Status(ErrorCode::LimitExceeded, "too many assignments arrived during one request"));
+            }
+            pushed_.push_back(storage);
+            continue;
+        }
+        if (view.correlation_id != correlation) {
+            return abandon(Status(ErrorCode::ProtocolError, "reply does not belong to the pending request"));
+        }
+        if (view.type == MessageType::Error) {
+            Result<ErrorMessage> error = decode_error_message(view.payload, limits_);
+            if (!error.ok()) {
+                return abandon(error.status());
+            }
+            if (error.value().code == ErrorCode::Ok) {
+                return Status(ErrorCode::ProtocolError, "coordinator reported an error without a code");
+            }
+            return Status(error.value().code, error.value().message);
+        }
+        if (view.type != reply_type_of(request_type)) {
+            return abandon(Status(ErrorCode::ProtocolError, "unexpected reply " +
+                                                                std::string(message_type_name(view.type))));
+        }
+        return std::vector<std::byte>(view.payload.begin(), view.payload.end());
     }
-    return std::vector<std::byte>(frame.value().payload.begin(), frame.value().payload.end());
 }
 
 Status CoordinatorClient::call_hello(const HelloMessage& message, HelloAckMessage& reply) {
@@ -1251,6 +1416,11 @@ Status WorkerAgent::handle_assignment(const AssignMessage& message) {
     if (!status.ok()) {
         return status;
     }
+    if (reply.code != ErrorCode::Ok) {
+        // Cancelled or revoked in between: the work must not be executed.
+        ++rejected_assignments_;
+        return Status(reply.code, "assignment lost its authority: " + reply.detail);
+    }
 
     if (hold_assignments_) {
         return Status{};
@@ -1292,7 +1462,7 @@ Status WorkerAgent::handle_assignment(const AssignMessage& message) {
 
 Status WorkerAgent::run() {
     while (!exit_requested_) {
-        Result<FrameView> frame = receive_frame(client_.socket(), limits_, storage_);
+        Result<FrameView> frame = client_.receive(storage_);
         if (!frame.ok()) {
             return frame.status();
         }

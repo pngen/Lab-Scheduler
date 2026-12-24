@@ -73,6 +73,7 @@ void reject(Eligibility& eligibility, RejectReason reason, std::size_t maximum) 
 
 struct CandidateResource {
     ResourceId id{};
+    const ResourceRecord* record = nullptr;  // valid while the scheduler state is locked
     ResourceGeneration generation{};
     ResourceClass resource_class = ResourceClass::Worker;
     std::string name{};
@@ -101,10 +102,14 @@ std::uint64_t effective_memory_bytes(const ResourceRecord& resource) noexcept {
 }
 
 bool reserved_by_other_placement(const SchedulerState& state, ExperimentId experiment, ResourceId resource,
-                                 ScheduleRequestId exclude_request) {
+                                 ScheduleRequestId exclude_request,
+                                 std::optional<ExperimentGeneration> generation = std::nullopt) {
     for (const auto& entry : state.placements) {
         const PlacementRecord& placement = entry.second;
         if (placement.experiment != experiment || placement.request == exclude_request) {
+            continue;
+        }
+        if (generation.has_value() && !(placement.experiment_generation == *generation)) {
             continue;
         }
         if (!placement_state_is_live(placement.state)) {
@@ -123,8 +128,41 @@ bool reserved_by_other_placement(const SchedulerState& state, ExperimentId exper
     return false;
 }
 
+// Whether the requirement binds something a resource of its class cannot carry.
+// Such a constraint can never be checked, so it must not pass silently.
+bool binds_foreign_class(const ResourceRequirement& requirement) {
+    const ResourceClass kind = requirement.resource_class;
+    const bool model = requirement.model.has_value() || !requirement.model_version.empty() ||
+                       requirement.require_model_resident;
+    const bool simulator = requirement.simulator.has_value() || !requirement.simulator_version.empty() ||
+                           !requirement.simulator_scenario.empty();
+    const bool dataset = requirement.dataset.has_value() || requirement.dataset_version.has_value();
+    const bool environment = requirement.environment.has_value() || !requirement.environment_digest.empty();
+    const bool environment_class =
+        kind == ResourceClass::PhysicalEnvironment || kind == ResourceClass::VirtualEnvironment;
+    return (model && kind != ResourceClass::Model) || (simulator && kind != ResourceClass::Simulator) ||
+           (dataset && kind != ResourceClass::Dataset) || (environment && !environment_class) ||
+           (requirement.physical_environment.has_value() && kind != ResourceClass::PhysicalEnvironment) ||
+           (requirement.virtual_environment.has_value() && kind != ResourceClass::VirtualEnvironment);
+}
+
 std::optional<RejectReason> class_specific_reason(const ResourceRecord& resource,
                                                   const ResourceRequirement& requirement) {
+    if (binds_foreign_class(requirement)) {
+        return RejectReason::Unsupported;
+    }
+    if (requirement.accelerator.has_value()) {
+        const auto found = std::find_if(
+            resource.accelerators.begin(), resource.accelerators.end(),
+            [&](const AcceleratorAttachment& attachment) { return attachment.id == *requirement.accelerator; });
+        if (found == resource.accelerators.end()) {
+            return RejectReason::AcceleratorMismatch;
+        }
+        // The named accelerator has to hold the memory, not another one beside it.
+        if (found->memory_bytes < requirement.min_memory_bytes) {
+            return RejectReason::MemoryExhausted;
+        }
+    }
     switch (resource.resource_class) {
         case ResourceClass::Model: {
             if (!resource.model.has_value()) {
@@ -141,18 +179,8 @@ std::optional<RejectReason> class_specific_reason(const ResourceRecord& resource
             }
             return std::nullopt;
         }
-        case ResourceClass::Gpu: {
-            if (requirement.accelerator.has_value()) {
-                const auto found = std::find_if(resource.accelerators.begin(), resource.accelerators.end(),
-                                                [&](const AcceleratorAttachment& attachment) {
-                                                    return attachment.id == *requirement.accelerator;
-                                                });
-                if (found == resource.accelerators.end()) {
-                    return RejectReason::AcceleratorMismatch;
-                }
-            }
+        case ResourceClass::Gpu:
             return std::nullopt;
-        }
         case ResourceClass::Simulator: {
             if (!resource.simulator.has_value()) {
                 return RejectReason::SimulatorMismatch;
@@ -201,6 +229,10 @@ std::optional<RejectReason> class_specific_reason(const ResourceRecord& resource
                 !(resource.environment->physical_environment == *requirement.physical_environment)) {
                 return RejectReason::EnvironmentMismatch;
             }
+            if (!requirement.environment_digest.empty() &&
+                resource.environment->image_digest != requirement.environment_digest) {
+                return RejectReason::EnvironmentDigestMismatch;
+            }
             if (requirement.require_current_evidence && resource.readiness != ReadinessState::Ready) {
                 return RejectReason::EnvironmentNotReady;
             }
@@ -232,7 +264,8 @@ std::optional<RejectReason> class_specific_reason(const ResourceRecord& resource
     return std::nullopt;
 }
 
-Eligibility evaluate_resource(const ScheduleRequest& request,
+Eligibility evaluate_resource(const SchedulerState& state, std::uint32_t sessions_in_use,
+                              const ScheduleRequest& request,
                               const ResourceRequirement& requirement, const ResourceRecord& resource,
                               const Limits& limits) {
     Eligibility result;
@@ -263,7 +296,8 @@ Eligibility evaluate_resource(const ScheduleRequest& request,
                                                                    : RejectReason::EvidenceNotAuthoritative,
                maximum);
     }
-    if (!request.tenant.empty() && !resource.tenant.empty() && request.tenant != resource.tenant) {
+    // Leaving the tenant out must not open the resources of every tenant.
+    if (!resource.tenant.empty() && request.tenant != resource.tenant) {
         reject(result, RejectReason::TenantViolation, maximum);
     }
     if (!resource.capabilities.contains_all(requirement.required_capabilities)) {
@@ -297,8 +331,14 @@ Eligibility evaluate_resource(const ScheduleRequest& request,
     if (exclusive && resource.total_occupancy() != 0) {
         reject(result, RejectReason::ExclusivityConflict, maximum);
     }
-    if (available < slots) {
+    if (available < slots || requirement.min_slots > resource.capacity.slots ||
+        sessions_in_use >= session_capacity(resource.capacity, resource.simulator)) {
         reject(result, RejectReason::CapacityExhausted, maximum);
+    }
+    if (request.experiment_anti_affinity &&
+        reserved_by_other_placement(state, request.experiment, resource.id, request.id,
+                                    request.experiment_generation)) {
+        reject(result, RejectReason::AntiAffinityViolation, maximum);
     }
     if (requirement.min_memory_bytes > effective_memory_bytes(resource)) {
         reject(result, RejectReason::MemoryExhausted, maximum);
@@ -391,9 +431,12 @@ void compute_additive_values(const SchedulerState& state, const ScheduleRequest&
             }
         }
         if (memory >= requirement.min_memory_bytes && memory > 0) {
-            const std::int64_t excess = static_cast<std::int64_t>(
-                ((memory - requirement.min_memory_bytes) * static_cast<std::uint64_t>(kUnit)) / memory);
-            accelerator_fit = clamp_unit(kUnit - excess);
+            const std::uint64_t unit = static_cast<std::uint64_t>(kUnit);
+            const std::uint64_t surplus = memory - requirement.min_memory_bytes;
+            const std::uint64_t excess = surplus > std::numeric_limits<std::uint64_t>::max() / unit
+                                             ? surplus / (memory / unit)
+                                             : (surplus * unit) / memory;
+            accelerator_fit = clamp_unit(kUnit - static_cast<std::int64_t>(std::min(excess, unit)));
         }
     }
     out[static_cast<std::size_t>(RankingFactor::AcceleratorFit)] = accelerator_fit;
@@ -654,68 +697,46 @@ std::int64_t cross_bound(const ScheduleRequest& request, std::size_t n) {
     return bound;
 }
 
-bool validate_selection(const SchedulerState& state, const ScheduleRequest& request,
-                        const std::vector<const ResourceRecord*>& records,
-                        const std::vector<const CandidateResource*>& selection, RejectReason& failure) {
-    const std::size_t n = records.size();
-    for (std::size_t i = 0; i < n; ++i) {
-        for (std::size_t j = i + 1; j < n; ++j) {
-            if (records[i]->id == records[j]->id) {
-                failure = RejectReason::AlreadySelected;
-                return false;
-            }
+// Checks the resource chosen for requirement `index` against the ones already
+// chosen for the requirements before it. Doing this while the placement is built
+// keeps an invalid pair from using up the evaluation bound in every combination
+// it is part of.
+RejectReason conflict_with_selection(const ScheduleRequest& request, std::size_t index,
+                                     const CandidateResource& candidate,
+                                     const std::vector<const CandidateResource*>& current) {
+    for (const CandidateResource* selected : current) {
+        if (selected->id == candidate.id) {
+            return RejectReason::AlreadySelected;
         }
     }
     const std::vector<ResourceRequirement>& requirements = request.requirements;
+    const std::uint32_t group = requirements[index].affinity_group;
+    const auto joins = [group](const auto& constraint, std::uint32_t other) {
+        return (constraint.group_a == group && constraint.group_b == other) ||
+               (constraint.group_a == other && constraint.group_b == group);
+    };
     for (const AffinityConstraint& constraint : request.affinity) {
-        for (std::size_t i = 0; i < n && i < requirements.size(); ++i) {
-            if (requirements[i].affinity_group != constraint.group_a) {
-                continue;
-            }
-            for (std::size_t j = 0; j < n && j < requirements.size(); ++j) {
-                if (requirements[j].affinity_group != constraint.group_b) {
-                    continue;
-                }
-                if (!domains_are_equal(*records[i], *records[j], constraint.scope)) {
-                    failure = RejectReason::AffinityViolation;
-                    return false;
-                }
+        if (joins(constraint, group) && !domains_are_equal(*candidate.record, *candidate.record, constraint.scope)) {
+            return RejectReason::AffinityViolation;  // UNKNOWN is never the same domain
+        }
+        for (std::size_t j = 0; j < current.size(); ++j) {
+            if (joins(constraint, requirements[j].affinity_group) &&
+                !domains_are_equal(*candidate.record, *current[j]->record, constraint.scope)) {
+                return RejectReason::AffinityViolation;
             }
         }
     }
     for (const AntiAffinityConstraint& constraint : request.anti_affinity) {
-        for (std::size_t i = 0; i < n && i < requirements.size(); ++i) {
-            if (requirements[i].affinity_group != constraint.group_a) {
-                continue;
-            }
-            for (std::size_t j = 0; j < n && j < requirements.size(); ++j) {
-                if (requirements[j].affinity_group != constraint.group_b) {
-                    continue;
-                }
-                if (!domains_are_disjoint(*records[i], *records[j], constraint.scope)) {
-                    failure = RejectReason::AntiAffinityViolation;
-                    return false;
-                }
+        // A group separated from itself means its members, never one resource
+        // from itself.
+        for (std::size_t j = 0; j < current.size(); ++j) {
+            if (joins(constraint, requirements[j].affinity_group) &&
+                !domains_are_disjoint(*candidate.record, *current[j]->record, constraint.scope)) {
+                return RejectReason::AntiAffinityViolation;
             }
         }
     }
-    if (request.experiment_anti_affinity) {
-        for (const ResourceRecord* record : records) {
-            if (reserved_by_other_placement(state, request.experiment, record->id, request.id)) {
-                failure = RejectReason::AntiAffinityViolation;
-                return false;
-            }
-        }
-    }
-    if (request.exclusive) {
-        for (const CandidateResource* candidate : selection) {
-            if (!candidate->exclusive) {
-                failure = RejectReason::ExclusivityConflict;
-                return false;
-            }
-        }
-    }
-    return true;
+    return RejectReason::None;
 }
 
 struct SearchOutcome {
@@ -748,16 +769,7 @@ void search_recursive(std::size_t index, std::int64_t partial, const std::vector
         std::vector<const ResourceRecord*> records;
         records.reserve(current.size());
         for (const CandidateResource* candidate : current) {
-            const auto found = state.resources.find(candidate->id);
-            if (found == state.resources.end()) {
-                return;
-            }
-            records.push_back(&found->second);
-        }
-        RejectReason failure = RejectReason::None;
-        if (!validate_selection(state, request, records, current, failure)) {
-            outcome.cross_rejections[failure] += 1;
-            return;
+            records.push_back(candidate->record);
         }
         RankingCandidate candidate;
         candidate.selection = current;
@@ -789,6 +801,15 @@ void search_recursive(std::size_t index, std::int64_t partial, const std::vector
     for (const CandidateResource& candidate : plans[index].candidates) {
         if (partial + candidate.partial + remaining_max[index + 1] + bound < best_raw) {
             break;  // candidates are ordered by descending partial score
+        }
+        const RejectReason conflict = conflict_with_selection(request, index, candidate, current);
+        if (conflict != RejectReason::None) {
+            outcome.cross_rejections[conflict] += 1;
+            if (++outcome.evaluations >= limits.max_candidates_evaluated) {
+                outcome.truncated = true;
+                return;
+            }
+            continue;
         }
         current.push_back(&candidate);
         search_recursive(index + 1, partial + candidate.partial, remaining_max, state, request, limits, plans,
@@ -923,6 +944,14 @@ int reason_priority(RejectReason reason) noexcept {
     return 24;
 }
 
+// Explanations are kept in memory only; the oldest ones make room for new ones.
+void remember_decision(SchedulerState& state, const Limits& limits, DecisionId id, const Explanation& explanation) {
+    state.decisions.emplace(id, explanation);
+    while (state.decisions.size() > limits.max_placements) {
+        state.decisions.erase(state.decisions.begin());
+    }
+}
+
 RejectReason dominant_reason(const std::map<RejectReason, std::uint32_t>& counts) {
     RejectReason best = RejectReason::None;
     std::uint32_t best_count = 0;
@@ -942,6 +971,22 @@ RejectReason dominant_reason(const std::map<RejectReason, std::uint32_t>& counts
     return best;
 }
 }  // namespace
+
+Status check_commit_bounds(const SchedulerState& state, const Limits& limits, std::size_t released) {
+    if (state.placements.size() >= limits.max_placements) {
+        return Status(ErrorCode::ResourceExhausted, "placement log has reached its configured bound");
+    }
+    if (state.reservations.size() >= limits.max_reservations) {
+        return Status(ErrorCode::ResourceExhausted, "reservation ledger has reached its configured bound");
+    }
+    if (count_live_placements(state) >= limits.max_active_placements + released) {
+        return Status(ErrorCode::ResourceExhausted, "active placement bound reached");
+    }
+    if (count_active_reservations(state) >= limits.max_active_reservations + released) {
+        return Status(ErrorCode::ResourceExhausted, "active reservation bound reached");
+    }
+    return Status{};
+}
 
 Result<Decision> schedule_locked(SchedulerState& state, const EngineConfig& config, IdGenerator& ids,
                                  StoredRequest& stored, PlacementGeneration forced_generation,
@@ -966,6 +1011,14 @@ Result<Decision> schedule_locked(SchedulerState& state, const EngineConfig& conf
     plans.reserve(request.requirements.size());
     bool satisfiable = true;
     std::size_t unsatisfied_index = plans.max_size();
+    std::map<ResourceId, std::uint32_t> sessions;
+    for (const auto& entry : state.reservations) {
+        if (entry.second.state == ReservationState::Active) {
+            for (const ReservationClaim& claim : entry.second.claims) {
+                ++sessions[claim.resource];
+            }
+        }
+    }
 
     for (const ResourceRequirement& requirement : request.requirements) {
         RequirementPlan plan;
@@ -976,7 +1029,8 @@ Result<Decision> schedule_locked(SchedulerState& state, const EngineConfig& conf
                 continue;
             }
             ++plan.considered;
-            Eligibility eligibility = evaluate_resource(request, requirement, resource, limits);
+            Eligibility eligibility = evaluate_resource(state, sessions[resource.id], request, requirement,
+                                                         resource, limits);
             if (!eligibility.eligible) {
                 for (const RejectReason reason : eligibility.reasons) {
                     plan.reason_counts[reason] += 1;
@@ -992,6 +1046,7 @@ Result<Decision> schedule_locked(SchedulerState& state, const EngineConfig& conf
             }
             CandidateResource candidate;
             candidate.id = resource.id;
+            candidate.record = &resource;
             candidate.generation = resource.generation;
             candidate.resource_class = resource.resource_class;
             candidate.name = resource.name;
@@ -1070,7 +1125,7 @@ Result<Decision> schedule_locked(SchedulerState& state, const EngineConfig& conf
         }
         decision = make_no_placement_decision(std::move(decision), std::move(explanation), code,
                                               std::move(detail));
-        state.decisions.emplace(decision.id, decision.explanation);
+        remember_decision(state, limits, decision.id, decision.explanation);
         stored.state = RequestState::NoPlacement;
         stored.current_placement = PlacementId{};
         stored.detail = decision.failure_detail;
@@ -1108,7 +1163,7 @@ Result<Decision> schedule_locked(SchedulerState& state, const EngineConfig& conf
         }
         decision = make_no_placement_decision(std::move(decision), std::move(explanation), code,
                                               std::move(detail));
-        state.decisions.emplace(decision.id, decision.explanation);
+        remember_decision(state, limits, decision.id, decision.explanation);
         stored.state = RequestState::NoPlacement;
         stored.current_placement = PlacementId{};
         stored.detail = decision.failure_detail;
@@ -1120,17 +1175,9 @@ Result<Decision> schedule_locked(SchedulerState& state, const EngineConfig& conf
     const std::size_t requirement_count = plans.size();
 
     // --- 3. commit -----------------------------------------------------------
-    if (state.placements.size() >= limits.max_placements) {
-        return Status(ErrorCode::ResourceExhausted, "placement log has reached its configured bound");
-    }
-    if (state.reservations.size() >= limits.max_reservations) {
-        return Status(ErrorCode::ResourceExhausted, "reservation ledger has reached its configured bound");
-    }
-    if (count_live_placements(state) >= limits.max_active_placements) {
-        return Status(ErrorCode::ResourceExhausted, "active placement bound reached");
-    }
-    if (count_active_reservations(state) >= limits.max_active_reservations) {
-        return Status(ErrorCode::ResourceExhausted, "active reservation bound reached");
+    const Status room = check_commit_bounds(state, limits, 0);
+    if (!room.ok()) {
+        return room;
     }
 
     PlacementRecord placement;
@@ -1273,7 +1320,7 @@ Result<Decision> schedule_locked(SchedulerState& state, const EngineConfig& conf
     decision.placement = placement;
     decision.authority = authority;
     decision.explanation = explanation;
-    state.decisions.emplace(decision.id, explanation);
+    remember_decision(state, limits, decision.id, explanation);
     push_audit(state, config, "placement.committed", placement_summary(placement));
     return decision;
 }
@@ -1328,7 +1375,14 @@ Result<Decision> SchedulerEngine::submit_request(ScheduleRequest request) {
     push_audit(*state_, config_, "request.submitted",
                inserted.first->second.request.id.to_string() + " experiment=" +
                    inserted.first->second.request.experiment.to_string());
-    return schedule_locked(*state_, config_, ids_, inserted.first->second, PlacementGeneration{}, 0);
+    Result<Decision> decision =
+        schedule_locked(*state_, config_, ids_, inserted.first->second, PlacementGeneration{}, 0);
+    if (!decision.ok()) {
+        // A refused submission leaves no record behind that would hold its
+        // identity and an active request slot for good.
+        state_->requests.erase(inserted.first);
+    }
+    return decision;
 }
 
 

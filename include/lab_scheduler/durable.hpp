@@ -12,6 +12,12 @@
 
 namespace lab_scheduler {
 
+// A worker incarnation that was superseded or lost and can never return.
+struct RetiredIncarnation {
+    WorkerId worker{};
+    WorkerBootId boot{};
+};
+
 // Durable scheduler state. Only durable facts are persisted: logical resource
 // identities with their static capability records, placement history,
 // scheduling requests, reservations, policy, and the coordinator epoch.
@@ -27,6 +33,7 @@ struct DurableState {
     std::vector<PlacementRecord> placements{};
     std::vector<ReservationRecord> reservations{};
     std::string integrity_note{};
+    std::vector<RetiredIncarnation> retired_incarnations{};  // oldest first per worker
 };
 
 Status validate_durable_state(const DurableState& state);

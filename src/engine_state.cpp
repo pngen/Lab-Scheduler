@@ -50,6 +50,43 @@ bool placement_state_is_live(PlacementState state) noexcept {
     return false;
 }
 
+void retire_boot(SchedulerState& state, WorkerId worker, WorkerBootId boot) {
+    if (is_retired_boot(state, worker, boot)) {
+        return;
+    }
+    std::vector<WorkerBootId>& boots = state.retired_boots[worker];
+    if (boots.size() >= kMaxRetiredBootsPerWorker) {
+        boots.erase(boots.begin());
+    }
+    boots.push_back(boot);
+}
+
+bool is_retired_boot(const SchedulerState& state, WorkerId worker, WorkerBootId boot) {
+    const auto retired = state.retired_boots.find(worker);
+    return retired != state.retired_boots.end() &&
+           std::find(retired->second.begin(), retired->second.end(), boot) != retired->second.end();
+}
+
+std::uint32_t active_claims(const SchedulerState& state, ResourceId resource) {
+    std::uint32_t count = 0;
+    for (const auto& entry : state.reservations) {
+        if (entry.second.state != ReservationState::Active) {
+            continue;
+        }
+        for (const ReservationClaim& claim : entry.second.claims) {
+            if (claim.resource == resource) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+std::uint32_t session_capacity(const ResourceCapacity& capacity,
+                               const std::optional<SimulatorDescriptor>& simulator) noexcept {
+    return simulator.has_value() ? std::min(capacity.max_sessions, simulator->max_sessions) : capacity.max_sessions;
+}
+
 bool release_reservation(SchedulerState& state, ReservationRecord& reservation, ReservationState target,
                          std::string detail) {
     if (reservation.state != ReservationState::Active) {
@@ -206,8 +243,7 @@ ResourceLossReport invalidate_worker_incarnation(SchedulerState& state, const En
 ResourceLossReport adopt_worker_incarnation(SchedulerState& state, const EngineConfig& config, WorkerId worker,
                                             WorkerBootId boot, std::string detail) {
     ResourceLossReport report;
-    const auto retired = state.retired_boots.find(worker);
-    if (retired != state.retired_boots.end() && retired->second.count(boot) != 0) {
+    if (is_retired_boot(state, worker, boot)) {
         report.worker = worker;
         report.boot = boot;
         report.status = Status(ErrorCode::StaleWorker, "worker " + worker.to_string() + " boot=" +
@@ -245,7 +281,7 @@ ResourceLossReport adopt_worker_incarnation(SchedulerState& state, const EngineC
     const WorkerBootId previous = found->second.boot;
     report = invalidate_worker_incarnation(state, config, worker, previous, detail);
     report.incarnation_adopted = true;
-    state.retired_boots[worker].insert(previous);
+    retire_boot(state, worker, previous);
     found = state.workers.find(worker);
     found->second.boot = boot;
     found->second.connected = true;
@@ -262,8 +298,7 @@ bool is_current_incarnation(const SchedulerState& state, WorkerId worker, Worker
     if (found == state.workers.end() || !(found->second.boot == boot)) {
         return false;
     }
-    const auto retired = state.retired_boots.find(worker);
-    return retired == state.retired_boots.end() || retired->second.count(boot) == 0;
+    return !is_retired_boot(state, worker, boot);
 }
 
 SchedulerEngine::SchedulerEngine(EngineConfig config)
@@ -513,6 +548,33 @@ DurableState SchedulerEngine::export_state() const {
     for (const auto& entry : state_->reservations) {
         out.reservations.push_back(entry.second);
     }
+    for (const auto& entry : state_->retired_boots) {
+        for (const WorkerBootId& boot : entry.second) {
+            out.retired_incarnations.push_back(RetiredIncarnation{entry.first, boot});
+        }
+    }
+    // A diagnostic text longer than the loader accepts would make the whole
+    // state unreadable, so its durable form is shortened.
+    const std::size_t longest = config_.limits.max_string_length;
+    const auto shorten = [longest](std::string& text) {
+        if (text.size() > longest) {
+            text.resize(longest);
+        }
+    };
+    for (ResourceRecord& resource : out.resources) {
+        shorten(resource.health_detail);
+        shorten(resource.authority_detail);
+    }
+    for (StoredRequest& stored : out.requests) {
+        shorten(stored.detail);
+    }
+    for (PlacementRecord& placement : out.placements) {
+        shorten(placement.detail);
+        shorten(placement.completion_detail);
+    }
+    for (ReservationRecord& reservation : out.reservations) {
+        shorten(reservation.detail);
+    }
     return out;
 }
 
@@ -564,7 +626,7 @@ ResourceLossReport SchedulerEngine::mark_worker_lost(WorkerId worker, WorkerBoot
     report = invalidate_worker_incarnation(*state_, config_, worker, boot, std::move(detail));
     // A lost incarnation never becomes current again: the worker must return
     // with a fresh boot identity.
-    state_->retired_boots[worker].insert(boot);
+    retire_boot(*state_, worker, boot);
     return report;
 }
 

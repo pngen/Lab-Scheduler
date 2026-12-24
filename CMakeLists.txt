@@ -7,6 +7,7 @@ project(LabScheduler
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+find_package(Threads REQUIRED)
 
 option(LAB_SCHEDULER_BUILD_TESTS "Build Lab Scheduler tests" ON)
 option(LAB_SCHEDULER_BUILD_EXAMPLES "Build Lab Scheduler examples" ON)
@@ -38,7 +39,7 @@ if(LAB_SCHEDULER_ENABLE_ADDRESS_SANITIZER)
         # Debug information keeps ASAN reports usable and avoids C5072, which
         # /WX would otherwise turn into an error in Release builds.
         add_compile_options(/fsanitize=address /Zi)
-        add_link_options(/INCREMENTAL:NO)
+        add_link_options(/INCREMENTAL:NO /DEBUG)
     else()
         add_compile_options(-fsanitize=address -fno-omit-frame-pointer -g)
         add_link_options(-fsanitize=address)
@@ -81,6 +82,7 @@ target_include_directories(lab_scheduler
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_features(lab_scheduler PUBLIC cxx_std_20)
 lab_scheduler_strict(lab_scheduler)
+target_link_libraries(lab_scheduler PUBLIC Threads::Threads)
 if(WIN32)
     target_link_libraries(lab_scheduler PUBLIC ws2_32)
 endif()
@@ -160,13 +162,26 @@ if(LAB_SCHEDULER_BUILD_TESTS)
         tests/test_concurrency.cpp
         tests/test_property.cpp
         tests/test_adversarial.cpp
-        tests/test_regression.cpp)
+        tests/test_regression.cpp
+        tests/test_contract.cpp
+        tests/test_server_contract.cpp)
     target_include_directories(lab-scheduler-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(lab-scheduler-tests PRIVATE LabScheduler::lab_scheduler)
     lab_scheduler_strict(lab-scheduler-tests)
     set_target_properties(lab-scheduler-tests PROPERTIES WIN32_EXECUTABLE OFF)
 
     add_test(NAME lab_scheduler_tests COMMAND lab-scheduler-tests)
+    if(LAB_SCHEDULER_BUILD_TOOLS)
+        # The programs are tested as real processes.
+        target_sources(lab-scheduler-tests PRIVATE tests/test_process_contract.cpp)
+        target_compile_definitions(lab-scheduler-tests PRIVATE
+            LAB_SCHEDULER_COORDINATOR_EXE="$<TARGET_FILE:lab-scheduler-coordinator>"
+            LAB_SCHEDULER_WORKER_EXE="$<TARGET_FILE:lab-scheduler-worker>"
+            LAB_SCHEDULER_CLI_EXE="$<TARGET_FILE:lab-scheduler-cli>")
+        add_dependencies(lab-scheduler-tests lab-scheduler-coordinator lab-scheduler-worker lab-scheduler-cli)
+        add_test(NAME lab_scheduler_cluster_proof
+            COMMAND lab-scheduler-cluster-proof --bin $<TARGET_FILE_DIR:lab-scheduler-cluster-proof>)
+    endif()
 endif()
 # --- examples and benchmarks -------------------------------------------------
 if(LAB_SCHEDULER_BUILD_EXAMPLES)

@@ -6,7 +6,7 @@
 #include <compare>
 #include <cstdint>
 #include <map>
-#include <set>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,9 +37,9 @@ struct SchedulerState {
     std::map<DecisionId, Explanation> decisions{};
     std::map<UnitKey, PlacementId> unit_current{};
     std::map<std::string, std::uint64_t> tenant_service{};
-    // Incarnations that were superseded by a newer boot or lost: a retired boot
-    // can never become a worker's current incarnation again.
-    std::map<WorkerId, std::set<WorkerBootId>> retired_boots{};
+    // Incarnations that were superseded by a newer boot or lost, oldest first: a
+    // retired boot can never become a worker's current incarnation again.
+    std::map<WorkerId, std::vector<WorkerBootId>> retired_boots{};
 
     std::vector<AuditRecord> audit{};
     std::uint64_t audit_sequence = 0;
@@ -54,6 +54,21 @@ void push_audit(SchedulerState& state, const EngineConfig& config, std::string k
 
 [[nodiscard]] std::uint32_t available_slots(const ResourceRecord& resource) noexcept;
 [[nodiscard]] bool placement_state_is_live(PlacementState state) noexcept;
+
+// A worker that restarts again and again must not grow the state without end:
+// the newest retired boots of each worker are remembered.
+inline constexpr std::size_t kMaxRetiredBootsPerWorker = 256;
+void retire_boot(SchedulerState& state, WorkerId worker, WorkerBootId boot);
+[[nodiscard]] bool is_retired_boot(const SchedulerState& state, WorkerId worker, WorkerBootId boot);
+
+// Number of active reservation claims on one resource (its sessions in use).
+[[nodiscard]] std::uint32_t active_claims(const SchedulerState& state, ResourceId resource);
+[[nodiscard]] std::uint32_t session_capacity(const ResourceCapacity& capacity,
+                                             const std::optional<SimulatorDescriptor>& simulator) noexcept;
+
+// Whether one more placement can be recorded and reserved once `released` live
+// placements have ended. Checked before anything is revoked or recorded.
+[[nodiscard]] Status check_commit_bounds(const SchedulerState& state, const Limits& limits, std::size_t released);
 
 // Releases a reservation exactly once. Returns false when the reservation was
 // already released or revoked, which makes duplicate release harmless.
